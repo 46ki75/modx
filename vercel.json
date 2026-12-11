@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
   "rewrites": [
     { "source": "/v1/responses", "destination": "/api/bridge" },
     { "source": "/v1/chat/completions", "destination": "/api/bridge" }
