@@ -1,0 +1,23 @@
+[settings]
+disable_tools = ["rust"]
+
+[tool_config]
+locked = true
+
+[tools]
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.145"
+
+[tasks.fmt]
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+
+[tasks.test]
+run = "cargo nextest run --locked --workspace"
+
+[tasks.check]
+depends = ["fmt-check", "lint", "test"]

@@ -1,0 +1,297 @@
+//! A single-user streaming Responses proxy over HTTP.
+
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Request, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header, uri::Authority},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq;
+use tokio::signal::unix::{SignalKind, signal};
+use url::Url;
+
+use auth::{Authorization, Failure, PROXY_TOKEN};
+
+const PATH: &str = "/v1/responses";
+const REQUEST_ID: &str = "x-request-id";
+
+mod auth;
+mod chat;
+#[cfg(test)]
+mod tests;
+
+struct Proxy {
+    http: reqwest::Client,
+    upstream: Url,
+    authorization: Authorization,
+}
+
+pub(super) async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()> {
+    ensure!(
+        !disable_client_auth || address.ip().is_loopback(),
+        "--dangerously-disable-client-auth requires a loopback address"
+    );
+    let mut settings = auth::load_settings()?;
+    let token = settings.remove(PROXY_TOKEN);
+    let client_auth = if disable_client_auth {
+        ClientAuth::LoopbackWithoutKey
+    } else {
+        ClientAuth::ApiKey(ProxyKey::new(token)?)
+    };
+    let authorization = Authorization::from_settings(settings)?;
+    let proxy = Proxy {
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(120))
+            .build()
+            .context("Cannot initialize the Responses HTTP client")?,
+        upstream: Url::parse(&format!("{}/responses", super::RESOURCE))?,
+        authorization: authorization.clone(),
+    };
+    let mut interrupt =
+        signal(SignalKind::interrupt()).context("Cannot register SIGINT handler")?;
+    let mut terminate =
+        signal(SignalKind::terminate()).context("Cannot register SIGTERM handler")?;
+    let listener = super::bind_tcp(address).await?;
+    if disable_client_auth {
+        eprintln!(
+            "Warning: Client authentication is disabled. Other local processes can use this proxy."
+        );
+    } else if !address.ip().is_loopback() {
+        eprintln!(
+            "Non-loopback HTTP is unencrypted. Use a TLS proxy or tunnel on untrusted networks."
+        );
+    }
+    let bound = listener.local_addr()?;
+    eprintln!("Serving POST http://{bound}{PATH}");
+    eprintln!("Serving POST http://{bound}{}", chat::PATH);
+    let result = tokio::select! {
+        result = axum::serve(listener, router(proxy, client_auth)) => result.context("Responses server failed"),
+        _ = interrupt.recv() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+    };
+    // Let any in-flight token rotation finish before the runtime stops.
+    authorization.close().await?;
+    result
+}
+
+#[derive(Clone)]
+enum ClientAuth {
+    ApiKey(ProxyKey),
+    LoopbackWithoutKey,
+}
+
+#[derive(Clone)]
+struct ProxyKey(HeaderValue);
+
+impl ProxyKey {
+    fn new(token: Option<String>) -> Result<Self> {
+        let token = token.context("MODX_PROXY_TOKEN is required; set a separate proxy API key in the environment or in .env")?;
+        ensure!(
+            token.len() >= 32 && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            "MODX_PROXY_TOKEN must be at least 32 printable ASCII characters without spaces"
+        );
+        let mut token = HeaderValue::from_str(&token).context("Invalid MODX_PROXY_TOKEN")?;
+        token.set_sensitive(true);
+        Ok(Self(token))
+    }
+
+    fn authorizes(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+            .is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("Bearer")
+                    && bool::from(token.as_bytes().ct_eq(self.0.as_bytes()))
+            })
+    }
+}
+
+fn has_loopback_host(headers: &HeaderMap) -> bool {
+    // A loopback bind alone does not protect against browser DNS rebinding.
+    headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Authority>().ok())
+        .is_some_and(|authority| {
+            let host = authority.host();
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+async fn authorize_client(
+    State(auth): State<ClientAuth>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match auth {
+        ClientAuth::ApiKey(key) if !key.authorizes(request.headers()) => missing_proxy_key(),
+        ClientAuth::LoopbackWithoutKey if !has_loopback_host(request.headers()) => api_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "Expected a loopback Host header",
+        ),
+        _ => next.run(request).await,
+    }
+}
+
+fn missing_proxy_key() -> Response {
+    let mut response = api_error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "Provide the configured proxy API key as a bearer token",
+    );
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"modx\""),
+    );
+    response
+}
+
+fn router(proxy: Proxy, auth: ClientAuth) -> Router {
+    Router::new()
+        .route(PATH, post(responses))
+        .merge(chat::router())
+        .route_layer(middleware::from_fn_with_state(auth, authorize_client))
+        .with_state(Arc::new(proxy))
+}
+
+async fn responses(
+    State(proxy): State<Arc<Proxy>>,
+    body: Result<Json<Map<String, Value>>, JsonRejection>,
+) -> Response {
+    let mut request = match body {
+        Ok(Json(request)) => request,
+        Err(error) => {
+            return api_error(
+                error.status(),
+                "invalid_request_error",
+                "Expected a JSON object",
+            );
+        }
+    };
+    for (field, required) in [("stream", true), ("store", false)] {
+        if let Some(value) = request.insert(field.to_owned(), Value::Bool(required))
+            && value != Value::Bool(required)
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("{field} must be {required}"),
+            );
+        }
+    }
+
+    match upstream_response(&proxy, &request).await {
+        Ok(response) => passthrough(response),
+        Err(error) => error,
+    }
+}
+
+async fn upstream_response(
+    proxy: &Proxy,
+    request: &Map<String, Value>,
+) -> Result<reqwest::Response, Response> {
+    let authorization = proxy.authorization.header().await.map_err(auth_error)?;
+    match proxy
+        .http
+        .post(proxy.upstream.clone())
+        .header(header::AUTHORIZATION, authorization)
+        .json(request)
+        .send()
+        .await
+    {
+        Ok(response) => Ok(response),
+        Err(error) if error.is_timeout() => Err(api_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "server_error",
+            "OpenAI did not respond in time",
+        )),
+        Err(_) => Err(api_error(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "Could not reach OpenAI",
+        )),
+    }
+}
+
+fn passthrough(upstream: reqwest::Response) -> Response {
+    (
+        upstream.status(),
+        response_headers(upstream.headers()),
+        Body::from_stream(upstream.bytes_stream()),
+    )
+        .into_response()
+}
+
+fn response_headers(upstream: &HeaderMap) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for name in [
+        header::CONTENT_TYPE,
+        header::RETRY_AFTER,
+        header::HeaderName::from_static(REQUEST_ID),
+    ] {
+        if let Some(value) = upstream.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers
+}
+
+fn auth_error(error: Failure) -> Response {
+    let (status, kind, message) = match error {
+        Failure::Reauthorize => (
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "The ChatGPT session has expired or been revoked. Run modx login and update your credentials.",
+        ),
+        Failure::InvalidClient => (
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "OpenAI rejected the OAuth client ID. Check MODX_CLIENT_ID.",
+        ),
+        Failure::MissingPlanPermission => (
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "ChatGPT plan usage was not granted. Sign in again and grant it.",
+        ),
+        Failure::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "Could not refresh the ChatGPT access token. Try again shortly.",
+        ),
+        Failure::Storage => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "Could not save the rotated refresh token. Check the session directory.",
+        ),
+    };
+    api_error(status, kind, message)
+}
+
+fn api_error(status: StatusCode, kind: &str, message: &str) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "error": { "type": kind, "message": message } })),
+    )
+        .into_response()
+}
