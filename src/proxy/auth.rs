@@ -13,6 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderValue, StatusCode};
+use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, time::Instant};
 use url::Url;
@@ -44,7 +45,9 @@ impl Authorization {
             let client_id = settings
                 .remove(CLIENT_ID)
                 .context("Set MODX_CLIENT_ID to the issued OAuth client ID")?;
-            let dir = crate::app_dirs()?.config_dir().join("sessions");
+            let dirs = ProjectDirs::from("", "", "modx")
+                .context("Cannot locate the app config directory")?;
+            let dir = dirs.config_dir().join("sessions");
             let endpoint = Url::parse(&format!("{ISSUER}/api/accounts/oauth/token"))?;
             let http = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

@@ -8,6 +8,24 @@ use serde_json::{Value, json};
 
 use super::*;
 
+const HOST_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+const HOST_URN: &str = "urn:uuid:550e8400-e29b-41d4-a716-446655440000";
+
+#[test]
+fn accepts_stable_bare_and_urn_uuidv4_host_ids() -> Result<()> {
+    assert_eq!(parse_host_id(HOST_ID)?.urn().to_string(), HOST_URN);
+    assert_eq!(parse_host_id(HOST_URN)?.urn().to_string(), HOST_URN);
+    for invalid in [
+        "",
+        "not-a-uuid",
+        "550e8400-e29b-11d4-a716-446655440000",
+        "550e8400-e29b-41d4-1716-446655440000",
+    ] {
+        assert!(parse_host_id(invalid).is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn ignores_wrong_state_but_reports_denied_consent() -> Result<()> {
     let callback = Url::parse("http://127.0.0.1:12345/auth/callback")?;
@@ -52,7 +70,7 @@ async fn complete_sign_in(wrong_nonce: bool) -> Result<Value> {
         None,
     )
     .map_err(|error| anyhow!(error))?;
-    let host_id = Uuid::new_v4();
+    let host_id = parse_host_id(HOST_URN)?;
     let authorization = RefCell::new(BTreeMap::<String, String>::new());
     let mock_response = |request: HttpRequest| -> io::Result<HttpResponse> {
         assert_eq!(request.uri().host(), Some("auth.openai.com"));
@@ -123,7 +141,7 @@ async fn complete_sign_in(wrong_nonce: bool) -> Result<Value> {
     let credentials = sign_in(&http, host_id, async |url| {
         let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
         assert_eq!(query["client_id"], REGISTRATION_CLIENT);
-        assert_eq!(query["ext_agent_host_id"], host_id.urn().to_string());
+        assert_eq!(query["ext_agent_host_id"], HOST_URN);
         assert_eq!(query["agent_name_hint"], "modx");
         assert_eq!(query["resource"], RESOURCE);
         assert_eq!(query["response_type"], "code");

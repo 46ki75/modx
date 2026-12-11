@@ -1,10 +1,9 @@
 //! Sign in with ChatGPT and serve streaming Responses over HTTP.
 
 use std::{
-    fs::{self, OpenOptions},
+    env,
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
     process::ExitCode,
     sync::Arc,
     time::Duration,
@@ -19,7 +18,6 @@ use axum::{
     routing::get,
 };
 use clap::{Parser, Subcommand};
-use directories::ProjectDirs;
 use openidconnect::{
     AccessTokenHash, AsyncHttpClient, AuthType, AuthorizationCode, ClientId, CsrfToken, IssuerUrl,
     Nonce, OAuth2TokenResponse, PkceCodeChallenge, RedirectUrl, Scope, TokenResponse,
@@ -32,7 +30,7 @@ use tokio::{
     time::timeout,
 };
 use url::Url;
-use uuid::Uuid;
+use uuid::{Uuid, Variant, Version};
 
 const ISSUER: &str = "https://auth.openai.com";
 const RESOURCE: &str = "https://api.openai.com/v1";
@@ -58,6 +56,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Open browser sign-in and print credential JSON to stdout.
+    ///
+    /// Set MODX_HOST_ID in the process environment to this host's stable
+    /// UUIDv4, with or without the urn:uuid: prefix. No app state is written.
     Login,
     /// Serve /v1/responses and /v1/chat/completions over HTTP.
     ///
@@ -117,13 +118,10 @@ async fn main() -> ExitCode {
     }
 }
 
-fn app_dirs() -> Result<ProjectDirs> {
-    ProjectDirs::from("", "", "modx").context("Cannot locate the app config directory")
-}
-
 async fn login() -> Result<()> {
-    let dirs = app_dirs()?;
-    let host_id = load_host_id(dirs.config_dir()).context("Cannot load or create the host ID")?;
+    let host_id =
+        env::var("MODX_HOST_ID").context("Set MODX_HOST_ID to this host's stable UUIDv4")?;
+    let host_id = parse_host_id(&host_id)?;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -159,29 +157,13 @@ async fn open_browser(url: Url) -> Result<()> {
     .context("Browser launcher task failed")
 }
 
-fn load_host_id(dir: &Path) -> Result<Uuid> {
-    fs::create_dir_all(dir)?;
-    let path = dir.join("host-id");
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(&path) {
-        Ok(mut file) => {
-            let host_id = Uuid::new_v4();
-            writeln!(file, "{host_id}")?;
-            Ok(host_id)
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let host_id = Uuid::parse_str(fs::read_to_string(path)?.trim())?;
-            ensure!(host_id.get_version_num() == 4, "Host ID must be a UUIDv4");
-            Ok(host_id)
-        }
-        Err(error) => Err(error.into()),
-    }
+fn parse_host_id(value: &str) -> Result<Uuid> {
+    Uuid::parse_str(value.trim())
+        .ok()
+        .filter(|id| {
+            id.get_variant() == Variant::RFC4122 && id.get_version() == Some(Version::Random)
+        })
+        .context("MODX_HOST_ID must be a UUIDv4, with or without the urn:uuid: prefix")
 }
 
 async fn bind_tcp(address: SocketAddr) -> Result<TcpListener> {
