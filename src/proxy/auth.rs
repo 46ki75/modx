@@ -3,30 +3,35 @@
 use std::{
     collections::BTreeMap,
     env,
-    fs::{DirBuilder, File, Metadata, OpenOptions},
-    io::ErrorKind,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    io::{self, IsTerminal, Read, Write},
     sync::Arc,
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
-use axum::http::{HeaderValue, StatusCode};
-use directories::ProjectDirs;
-use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, time::Instant};
+use anyhow::{Context, Result, bail, ensure};
+use axum::http::HeaderValue;
+use serde::Deserialize;
+use tokio::{
+    sync::{Mutex, oneshot},
+    time::Instant,
+};
 use url::Url;
+use uuid::Uuid;
+use vercel_runtime::AppState;
 
-use crate::{ISSUER, PLAN_SCOPE, REGISTRATION_CLIENT, RESOURCE};
+use store::{Attempt, Claim, Seed, Store, Update};
 
-const CLIENT_ID: &str = "MODX_CLIENT_ID";
-const REFRESH_TOKEN: &str = "MODX_REFRESH_TOKEN";
+use crate::{ISSUER, PLAN_SCOPE, RESOURCE};
 const ACCESS_TOKEN: &str = "MODX_ACCESS_TOKEN";
 pub(super) const PROXY_TOKEN: &str = "MODX_PROXY_TOKEN";
-const SETTINGS: [&str; 4] = [CLIENT_ID, REFRESH_TOKEN, ACCESS_TOKEN, PROXY_TOKEN];
+const REDIS_URL: &str = "REDIS_URL";
+const KV_URL: &str = "KV_URL";
+const SETTINGS: [&str; 4] = [ACCESS_TOKEN, PROXY_TOKEN, REDIS_URL, KV_URL];
+const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
+const CONTENTION_DELAY: Duration = Duration::from_secs(1);
 
+mod store;
 #[cfg(test)]
 mod tests;
 
@@ -40,33 +45,24 @@ enum Mode {
 }
 
 impl Authorization {
-    pub(super) fn from_settings(mut settings: BTreeMap<String, String>) -> Result<Self> {
-        if settings.contains_key(CLIENT_ID) || settings.contains_key(REFRESH_TOKEN) {
-            let client_id = settings
-                .remove(CLIENT_ID)
-                .context("Set MODX_CLIENT_ID to the issued OAuth client ID")?;
-            let dirs = ProjectDirs::from("", "", "modx")
-                .context("Cannot locate the app config directory")?;
-            let dir = dirs.config_dir().join("sessions");
-            let endpoint = Url::parse(&format!("{ISSUER}/api/accounts/oauth/token"))?;
-            let http = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .timeout(Duration::from_secs(15))
-                .build()
-                .context("Cannot initialize the refresh HTTP client")?;
-            let session = Session::open(
-                &dir,
-                &client_id,
-                settings.remove(REFRESH_TOKEN),
-                http,
-                endpoint,
-            )?;
-            Ok(Self(Mode::Refresh(Arc::new(Mutex::new(session)))))
-        } else {
-            let token = settings.remove(ACCESS_TOKEN).context("Set MODX_CLIENT_ID and MODX_REFRESH_TOKEN, or set MODX_ACCESS_TOKEN for manual mode")?;
-            Self::from_access_token(&token)
+    pub(super) async fn from_settings(mut settings: BTreeMap<String, String>) -> Result<Self> {
+        if let Some(token) = settings.remove(ACCESS_TOKEN) {
+            return Self::from_access_token(&token);
         }
+        let redis_url = settings
+            .remove(REDIS_URL)
+            .context("Set REDIS_URL for automatic refresh, or MODX_ACCESS_TOKEN for manual mode")?;
+        let store = Store::active(&redis_url).await?;
+        let endpoint = Url::parse(&format!("{ISSUER}/api/accounts/oauth/token"))?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .context("Cannot initialize the refresh HTTP client")?;
+        Ok(Self(Mode::Refresh(Arc::new(Mutex::new(Session::new(
+            store, http, endpoint,
+        ))))))
     }
 
     pub(super) fn from_access_token(token: &str) -> Result<Self> {
@@ -75,7 +71,7 @@ impl Authorization {
         )))
     }
 
-    pub(super) async fn header(&self) -> Result<HeaderValue, Failure> {
+    pub(super) async fn header(&self, vercel: Option<&AppState>) -> Result<HeaderValue, Failure> {
         match &self.0 {
             Mode::Static(header) => Ok(header.clone()),
             Mode::Refresh(session) => {
@@ -84,9 +80,17 @@ impl Authorization {
                 }
                 let session = session.clone();
                 // A downstream disconnect must not cancel an exchange that may rotate the token.
-                tokio::spawn(async move { session.lock().await.header().await })
-                    .await
-                    .map_err(|_| Failure::Unavailable)?
+                let (send, receive) = oneshot::channel();
+                let refresh = async move {
+                    let result = session.lock().await.header().await;
+                    let _ = send.send(result);
+                };
+                if let Some(vercel) = vercel {
+                    vercel.wait_until(refresh);
+                } else {
+                    drop(tokio::spawn(refresh));
+                }
+                receive.await.map_err(|_| Failure::Unavailable)?
             }
         }
     }
@@ -95,14 +99,63 @@ impl Authorization {
         if let Mode::Refresh(session) = &self.0 {
             let mut session = session.lock().await;
             session.closed = true;
-            session.flush()?;
+            session.flush().await?;
         }
         Ok(())
     }
 }
 
-pub(super) fn load_settings() -> Result<BTreeMap<String, String>> {
-    let mut settings = read_dotenv(Path::new(".env"))?;
+/// Imports login JSON from stdin, storing only the issued client ID and refresh token in Redis.
+pub async fn seed_redis() -> Result<()> {
+    let stdin = io::stdin();
+    ensure!(
+        !stdin.is_terminal(),
+        "Pipe the credential JSON from modx login: modx login | modx redis"
+    );
+    let mut settings = load_process_settings()?;
+    let url = settings
+        .remove(REDIS_URL)
+        .context("Set REDIS_URL or KV_URL")?;
+    let credentials = read_import(stdin.lock())?;
+    let status = Store::activate(&url, &credentials.client_id, &credentials.refresh_token).await?;
+    if status == Seed::Existing {
+        eprintln!("Selected the existing Redis session without overwriting its refresh token.");
+    }
+    writeln!(io::stdout().lock(), "{}", credentials.client_id)
+        .context("Cannot write the selected client ID to stdout")?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ImportedCredentials {
+    client_id: String,
+    refresh_token: String,
+    scope: Option<String>,
+}
+
+fn read_import(input: impl Read) -> Result<ImportedCredentials> {
+    let mut json = Vec::new();
+    input
+        .take(MAX_IMPORT_BYTES + 1)
+        .read_to_end(&mut json)
+        .context("Cannot read credential JSON from stdin")?;
+    ensure!(
+        json.len() as u64 <= MAX_IMPORT_BYTES,
+        "Credential JSON is too large"
+    );
+    let credentials: ImportedCredentials = serde_json::from_slice(&json)
+        .context("Expected credential JSON with client_id and refresh_token from modx login")?;
+    ensure!(
+        credentials.scope.as_deref().is_none_or(|scope| scope
+            .split_ascii_whitespace()
+            .any(|scope| scope == PLAN_SCOPE)),
+        "ChatGPT plan usage was not granted; sign in again and grant it"
+    );
+    Ok(credentials)
+}
+
+pub(super) fn load_process_settings() -> Result<BTreeMap<String, String>> {
+    let mut settings = BTreeMap::new();
     for key in SETTINGS {
         match env::var(key) {
             Ok(value) => {
@@ -112,28 +165,17 @@ pub(super) fn load_settings() -> Result<BTreeMap<String, String>> {
             Err(error) => return Err(error).with_context(|| format!("Cannot read {key}")),
         }
     }
+    apply_redis_url_fallback(&mut settings);
     Ok(settings)
 }
 
-fn read_dotenv(path: &Path) -> Result<BTreeMap<String, String>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(error).context("Cannot open .env"),
-    };
-    let metadata = file.metadata().context("Cannot inspect .env permissions")?;
-    ensure!(
-        metadata.is_file() && is_private(&metadata),
-        ".env must be a private file owned by the current user (chmod 600 .env)"
-    );
-    let mut settings = BTreeMap::new();
-    for entry in dotenvy::from_read_iter(file) {
-        let (key, value) = entry.context("Cannot parse .env")?;
-        if SETTINGS.contains(&key.as_str()) {
-            settings.entry(key).or_insert(value);
-        }
+fn apply_redis_url_fallback(settings: &mut BTreeMap<String, String>) {
+    // KV_URL is the alternate TCP URL supplied by the Upstash Marketplace integration.
+    let redis_url = settings.remove(REDIS_URL).filter(|url| !url.is_empty());
+    let kv_url = settings.remove(KV_URL).filter(|url| !url.is_empty());
+    if let Some(url) = redis_url.or(kv_url) {
+        settings.insert(REDIS_URL.to_owned(), url);
     }
-    Ok(settings)
 }
 
 fn bearer_header(token: &str) -> Result<HeaderValue> {
@@ -155,69 +197,35 @@ pub(super) enum Failure {
     MissingPlanPermission,
     Unavailable,
     Storage,
+    RefreshInProgress,
+    RefreshUncertain,
 }
 
 struct Session {
     store: Store,
-    record: Record,
     http: reqwest::Client,
     endpoint: Url,
     access: Option<CachedAccess>,
     blocked: Option<Failure>,
     retry_at: Instant,
-    dirty: bool,
+    acquiring: Option<Attempt>,
+    pending: Option<(Uuid, Update)>,
     closed: bool,
 }
 
 impl Session {
-    fn open(
-        dir: &Path,
-        client_id: &str,
-        initial: Option<String>,
-        http: reqwest::Client,
-        endpoint: Url,
-    ) -> Result<Self> {
-        ensure!(
-            !client_id.is_empty()
-                && client_id.len() <= 200
-                && client_id != REGISTRATION_CLIENT
-                && client_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
-            "MODX_CLIENT_ID must be the issued OAuth client ID"
-        );
-        let store = Store::lock(dir, client_id)?;
-        let record = match store.load()? {
-            Some(record) => {
-                ensure!(
-                    record.client_id == client_id,
-                    "Saved refresh session does not match MODX_CLIENT_ID"
-                );
-                record
-            }
-            None => {
-                let initial = initial
-                    .filter(|token| !token.trim().is_empty())
-                    .context("Set MODX_REFRESH_TOKEN to initialize this session")?;
-                let record = Record {
-                    client_id: client_id.to_owned(),
-                    refresh_token: Some(initial),
-                };
-                store.save(&record)?;
-                record
-            }
-        };
-        Ok(Self {
+    fn new(store: Store, http: reqwest::Client, endpoint: Url) -> Self {
+        Self {
             store,
-            record,
             http,
             endpoint,
             access: None,
             blocked: None,
             retry_at: Instant::now(),
-            dirty: false,
+            acquiring: None,
+            pending: None,
             closed: false,
-        })
+        }
     }
 
     fn usable_now(&self) -> Option<HeaderValue> {
@@ -225,7 +233,7 @@ impl Session {
         self.access
             .as_ref()
             .filter(|token| {
-                !self.dirty
+                self.pending.is_none()
                     && !self.closed
                     && now < token.expires_at
                     && (now < token.refresh_at || now < self.retry_at)
@@ -237,29 +245,46 @@ impl Session {
         if self.closed {
             return Err(Failure::Unavailable);
         }
-        self.flush().map_err(|_| Failure::Storage)?;
+        self.flush().await.map_err(|_| Failure::Storage)?;
         if let Some(error) = self.blocked {
             return Err(error);
         }
         if let Some(header) = self.usable_now() {
             return Ok(header);
         }
-        let refresh_token = self
-            .record
-            .refresh_token
-            .as_deref()
-            .ok_or(Failure::Reauthorize)?;
-        let started = Instant::now();
-        if started < self.retry_at {
+        if Instant::now() < self.retry_at {
             return Err(Failure::Unavailable);
         }
-        let result = self.exchange(refresh_token).await;
-        match result {
+
+        // Redis may have granted the claim even if the reply was lost. Retry with
+        // the same owner until we know whether we can start the OAuth exchange.
+        let attempt = match self.acquiring.take() {
+            Some(attempt) => attempt,
+            None => match self.store.prepare_claim().await {
+                Ok(attempt) => attempt,
+                Err(_) => return self.defer(Failure::Storage, RETRY_DELAY),
+            },
+        };
+        let claim = match self.store.claim(&attempt).await {
+            Ok(claim) => claim,
+            Err(_) => {
+                self.acquiring = Some(attempt);
+                return self.defer(Failure::Storage, RETRY_DELAY);
+            }
+        };
+        let refresh_token = match claim {
+            Claim::Acquired(token) => token,
+            Claim::Busy | Claim::Changed => {
+                return self.defer(Failure::RefreshInProgress, CONTENTION_DELAY);
+            }
+            Claim::NoToken => return self.block(Failure::Reauthorize),
+        };
+
+        let started = Instant::now();
+        let (update, result) = match self.exchange(&refresh_token).await {
             Ok(response) => {
                 let (replacement, access) = response.into_tokens(started);
-                self.record.refresh_token = Some(replacement);
                 self.access = None;
-                self.dirty = true;
                 let result = match access {
                     Ok(access) => {
                         let header = access.header.clone();
@@ -267,34 +292,25 @@ impl Session {
                         Ok(header)
                     }
                     Err(Failure::MissingPlanPermission) => {
-                        self.blocked = Some(Failure::MissingPlanPermission);
-                        Err(Failure::MissingPlanPermission)
+                        self.block(Failure::MissingPlanPermission)
                     }
                     Err(error) => {
                         self.retry_at = Instant::now() + RETRY_DELAY;
                         Err(error)
                     }
                 };
-                self.flush().map_err(|_| Failure::Storage)?;
-                result
+                (Update::Rotate(replacement), result)
             }
-            Err(Failure::Reauthorize) => {
-                self.record.refresh_token = None;
-                self.access = None;
-                self.dirty = true;
-                self.flush().map_err(|_| Failure::Storage)?;
-                Err(Failure::Reauthorize)
-            }
-            Err(Failure::InvalidClient) => {
-                self.access = None;
-                self.blocked = Some(Failure::InvalidClient);
-                Err(Failure::InvalidClient)
-            }
-            Err(error) => {
-                self.retry_at = Instant::now() + RETRY_DELAY;
-                self.usable_now().ok_or(error)
-            }
-        }
+            Err(Failure::Reauthorize) => (Update::Revoke, self.block(Failure::Reauthorize)),
+            Err(Failure::InvalidClient) => (Update::Keep, self.block(Failure::InvalidClient)),
+            // The issuer may already have consumed the token. Leave the Redis claim
+            // in place rather than letting another process replay the same token.
+            Err(Failure::RefreshUncertain) => return self.block(Failure::RefreshUncertain),
+            Err(error) => (Update::Keep, self.defer(error, RETRY_DELAY)),
+        };
+        self.pending = Some((attempt.owner, update));
+        self.flush().await.map_err(|_| Failure::Storage)?;
+        result
     }
 
     async fn exchange(&self, refresh_token: &str) -> Result<RefreshResponse, Failure> {
@@ -303,24 +319,34 @@ impl Session {
             .post(self.endpoint.clone())
             .form(&[
                 ("grant_type", "refresh_token"),
-                ("client_id", &self.record.client_id),
+                ("client_id", self.store.client_id()),
                 ("refresh_token", refresh_token),
                 ("resource", RESOURCE),
             ])
             .send()
             .await
-            .map_err(|_| Failure::Unavailable)?;
-        if response.status() == StatusCode::OK {
-            let response: RefreshResponse =
-                response.json().await.map_err(|_| Failure::Unavailable)?;
+            .map_err(|error| {
+                if error.is_connect() {
+                    Failure::Unavailable
+                } else {
+                    Failure::RefreshUncertain
+                }
+            })?;
+        if response.status().is_success() {
+            let response: RefreshResponse = response
+                .json()
+                .await
+                .map_err(|_| Failure::RefreshUncertain)?;
             if response.refresh_token.trim().is_empty() {
-                return Err(Failure::Unavailable);
+                return Err(Failure::RefreshUncertain);
             }
             return Ok(response);
         }
-        if response.status().is_client_error()
-            && let Ok(error) = response.json::<OAuthError>().await
-        {
+        if response.status().is_client_error() {
+            let error = response
+                .json::<OAuthError>()
+                .await
+                .map_err(|_| Failure::Unavailable)?;
             return Err(match error.error.as_str() {
                 "invalid_client" => Failure::InvalidClient,
                 "invalid_grant"
@@ -331,14 +357,44 @@ impl Session {
                 | "refresh_token_reused" => Failure::Reauthorize,
                 _ => Failure::Unavailable,
             });
+        } else if response.status().is_server_error() {
+            // A gateway error may hide a successful exchange. Only a definite
+            // OAuth error lets us safely release the claim for another attempt.
+            return match response.json::<OAuthError>().await {
+                Ok(error)
+                    if matches!(
+                        error.error.as_str(),
+                        "temporarily_unavailable" | "server_error"
+                    ) =>
+                {
+                    Err(Failure::Unavailable)
+                }
+                _ => Err(Failure::RefreshUncertain),
+            };
         }
         Err(Failure::Unavailable)
     }
 
-    fn flush(&mut self) -> Result<()> {
-        if self.dirty {
-            self.store.save(&self.record)?;
-            self.dirty = false;
+    fn defer(&mut self, error: Failure, delay: Duration) -> Result<HeaderValue, Failure> {
+        self.retry_at = Instant::now() + delay;
+        self.usable_now().ok_or(error)
+    }
+
+    fn block(&mut self, error: Failure) -> Result<HeaderValue, Failure> {
+        self.access = None;
+        self.blocked = Some(error);
+        Err(error)
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        if let Some((owner, update)) = &self.pending {
+            let committed = self.store.finish(*owner, update).await?;
+            self.pending = None;
+            if !committed {
+                self.access = None;
+                self.blocked = Some(Failure::RefreshUncertain);
+                bail!("Redis no longer owns this refresh claim; sign in again");
+            }
         }
         Ok(())
     }
@@ -392,102 +448,4 @@ impl RefreshResponse {
 #[derive(Deserialize)]
 struct OAuthError {
     error: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Record {
-    client_id: String,
-    refresh_token: Option<String>,
-}
-
-fn create_private_dir(dir: &Path) -> Result<()> {
-    DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(dir)
-        .with_context(|| format!("Cannot create private directory {}", dir.display()))?;
-    let metadata = dir
-        .metadata()
-        .with_context(|| format!("Cannot inspect directory {}", dir.display()))?;
-    ensure!(
-        metadata.is_dir() && is_private(&metadata),
-        "Directory {} must be owned by the current user with mode 0700",
-        dir.display()
-    );
-    Ok(())
-}
-
-fn is_private(metadata: &Metadata) -> bool {
-    metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o077 == 0
-}
-
-struct Store {
-    path: PathBuf,
-    _lock: File,
-}
-
-impl Store {
-    fn lock(dir: &Path, client_id: &str) -> Result<Self> {
-        create_private_dir(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(dir.join(format!("{client_id}.lock")))
-            .context("Cannot open the refresh-session lock")?;
-        ensure!(
-            is_private(
-                &lock
-                    .metadata()
-                    .context("Cannot inspect the refresh-session lock")?
-            ),
-            "Refresh-session lock must be private"
-        );
-        lock.try_lock().context(
-            "Cannot lock this refresh session; check if another modx serve process is using it",
-        )?;
-        Ok(Self {
-            path: dir.join(format!("{client_id}.json")),
-            _lock: lock,
-        })
-    }
-
-    fn load(&self) -> Result<Option<Record>> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("Cannot open the refresh session"),
-        };
-        let metadata = file
-            .metadata()
-            .context("Cannot inspect the saved refresh session")?;
-        ensure!(
-            metadata.is_file() && is_private(&metadata),
-            "Saved refresh session must be private"
-        );
-        Ok(Some(
-            serde_json::from_reader(file).context("Cannot read the saved refresh session")?,
-        ))
-    }
-
-    fn save(&self, record: &Record) -> Result<()> {
-        let parent = self
-            .path
-            .parent()
-            .context("Refresh session has no parent directory")?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)
-            .context("Cannot create a private refresh-session file")?;
-        serde_json::to_writer(&mut temp, record).context("Cannot write the refresh session")?;
-        temp.as_file()
-            .sync_all()
-            .context("Cannot sync the refresh session")?;
-        temp.persist(&self.path)
-            .context("Cannot replace the saved refresh session")?;
-        File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .context("Cannot sync the refresh-session directory")?;
-        Ok(())
-    }
 }

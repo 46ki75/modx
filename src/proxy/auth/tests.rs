@@ -1,64 +1,109 @@
-use std::{collections::VecDeque, io::Write, os::unix::fs::PermissionsExt};
+use std::collections::VecDeque;
 
-use axum::{Json, Router, body::Bytes, response::IntoResponse, routing::post};
+use axum::{Json, Router, body::Bytes, http::StatusCode, response::IntoResponse, routing::post};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify, time::timeout};
 
 use super::*;
 
-const ID: &str = "oaiapp_test";
 const INITIAL: &str = "initial-refresh";
 
-fn private_dir() -> Result<tempfile::TempDir> {
-    Ok(tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()?)
+#[test]
+fn redis_url_prefers_the_canonical_value_then_kv_url() {
+    for (entries, expected) in [
+        (vec![(REDIS_URL, "redis"), (KV_URL, "kv")], "redis"),
+        (vec![(REDIS_URL, ""), (KV_URL, "kv")], "kv"),
+        (vec![(KV_URL, "kv")], "kv"),
+    ] {
+        let mut settings = entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        apply_redis_url_fallback(&mut settings);
+        assert_eq!(
+            settings,
+            BTreeMap::from([(REDIS_URL.to_owned(), expected.to_owned())])
+        );
+    }
+}
+
+#[tokio::test]
+async fn automatic_refresh_requires_redis_but_manual_mode_does_not() -> Result<()> {
+    let error = Authorization::from_settings(BTreeMap::new())
+        .await
+        .err()
+        .context("Expected missing Redis configuration")?;
+    assert_eq!(
+        error.to_string(),
+        "Set REDIS_URL for automatic refresh, or MODX_ACCESS_TOKEN for manual mode"
+    );
+    let manual_settings = [
+        (ACCESS_TOKEN.to_owned(), "manual-access".to_owned()),
+        (REDIS_URL.to_owned(), "unused".to_owned()),
+    ]
+    .into();
+    let auth = Authorization::from_settings(manual_settings).await?;
+    assert_eq!(
+        auth.header(None).await,
+        Ok(HeaderValue::from_static("Bearer manual-access"))
+    );
+    Ok(())
 }
 
 #[test]
-fn reads_credentials_from_private_dotenv() -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new()?;
-    writeln!(
-        file,
-        "{CLIENT_ID}={ID}\n{REFRESH_TOKEN}='{INITIAL}'\nIGNORED=value"
-    )?;
-    let settings = read_dotenv(file.path())?;
-    assert_eq!(settings[CLIENT_ID], ID);
-    assert_eq!(settings[REFRESH_TOKEN], INITIAL);
-    assert_eq!(settings.len(), 2);
-    file.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o644))?;
-    assert!(read_dotenv(file.path()).is_err());
+fn imports_only_credentials_needed_for_refresh() -> Result<()> {
+    let input = json!({
+        "client_id": "oaiapp_test", "refresh_token": "latest-refresh", "scope": PLAN_SCOPE,
+        "access_token": "not-persisted", "id_token": "not-persisted"
+    });
+    let credentials = read_import(input.to_string().as_bytes())?;
+    assert_eq!(credentials.client_id, "oaiapp_test");
+    assert_eq!(credentials.refresh_token, "latest-refresh");
+    assert!(
+        read_import(br#"{"client_id":"oaiapp_test","refresh_token":null}"#.as_slice()).is_err()
+    );
+    assert!(read_import(br#"{"client_id":"oaiapp_test","refresh_token":"token","scope":"openid offline_access"}"#.as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
+fn access_cache_refreshes_before_expiry() -> Result<()> {
+    let response: RefreshResponse =
+        serde_json::from_value(Step::success(INITIAL, "access", "replacement").body)?;
+    let started = Instant::now();
+    let (rotated, access) = response.into_tokens(started);
+    let access = access.expect("valid test access token");
+    assert_eq!(rotated, "replacement");
+    assert_eq!(access.header, "Bearer access");
+    assert!(access.header.is_sensitive());
+    assert_eq!(access.expires_at, started + Duration::from_secs(3600));
+    assert_eq!(access.refresh_at, started + Duration::from_secs(3540));
     Ok(())
 }
 
 #[tokio::test]
+#[ignore = "requires a test Redis database at MODX_TEST_REDIS_URL"]
 async fn shares_cached_access_and_resumes_with_the_latest_rotation() -> Result<()> {
-    let upstream = MockEndpoint::start([
-        Step::success(INITIAL, "access-1", "refresh-1"),
-        Step::success("refresh-1", "access-2", "refresh-2"),
-        Step::success("refresh-2", "access-3", "refresh-3"),
-    ])
+    let redis = TestRedis::from_env()?;
+    let upstream = MockEndpoint::start(
+        &redis.client_id,
+        [
+            Step::success(INITIAL, "access-1", "refresh-1"),
+            Step::success("refresh-1", "access-2", "refresh-2"),
+            Step::success("refresh-2", "access-3", "refresh-3"),
+        ],
+    )
     .await?;
-    let dir = private_dir()?;
-    let session = upstream.session(dir.path(), Some(INITIAL))?;
-    assert!(
-        upstream.session(dir.path(), Some(INITIAL)).is_err(),
-        "another process must not share the refresh token"
-    );
+    let session = upstream.session(&redis, Some(INITIAL)).await?;
     let auth = Authorization(Mode::Refresh(session.clone()));
-    let (first, second) = tokio::join!(auth.header(), auth.header());
+    let (first, second) = tokio::join!(auth.header(None), auth.header(None));
     assert_eq!(first, Ok(HeaderValue::from_static("Bearer access-1")));
     assert_eq!(second, first);
-    assert!(second.expect("cached header").is_sensitive());
     assert_eq!(upstream.remaining().await, 2);
 
-    let path = dir.path().join(format!("{ID}.json"));
-    assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
-    assert_eq!(
-        serde_json::from_reader::<_, Value>(File::open(&path)?)?,
-        json!({"client_id": ID, "refresh_token": "refresh-1"})
-    );
+    let fields = session.lock().await.store.fields().await?;
+    assert_eq!(fields["refresh_token"], "refresh-1");
+    assert!(!fields.values().any(|value| value.contains("access-1")));
     session
         .lock()
         .await
@@ -67,102 +112,178 @@ async fn shares_cached_access_and_resumes_with_the_latest_rotation() -> Result<(
         .expect("cached access exists")
         .refresh_at = Instant::now();
     assert_eq!(
-        auth.header().await,
+        auth.header(None).await,
         Ok(HeaderValue::from_static("Bearer access-2"))
     );
     drop(auth);
     drop(session);
 
-    let resumed = Authorization(Mode::Refresh(upstream.session(dir.path(), Some(INITIAL))?));
+    let resumed = upstream.session(&redis, Some(INITIAL)).await?;
+    let auth = Authorization(Mode::Refresh(resumed.clone()));
     assert_eq!(
-        resumed.header().await,
+        auth.header(None).await,
         Ok(HeaderValue::from_static("Bearer access-3"))
     );
     assert_eq!(upstream.remaining().await, 0);
+    resumed.lock().await.store.delete().await?;
     Ok(())
 }
 
 #[tokio::test]
+#[ignore = "requires a test Redis database at MODX_TEST_REDIS_URL"]
 async fn preserves_credentials_on_temporary_failure_and_clears_revoked_token() -> Result<()> {
-    let upstream = MockEndpoint::start([
-        Step::error(
-            INITIAL,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "temporarily_unavailable",
-        ),
-        Step::error(INITIAL, StatusCode::BAD_REQUEST, "refresh_token_reused"),
-    ])
+    let redis = TestRedis::from_env()?;
+    let upstream = MockEndpoint::start(
+        &redis.client_id,
+        [
+            Step::error(
+                INITIAL,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+            ),
+            Step::error(INITIAL, StatusCode::BAD_REQUEST, "refresh_token_reused"),
+        ],
+    )
     .await?;
-    let dir = private_dir()?;
-    let session = upstream.session(dir.path(), Some(INITIAL))?;
+    let session = upstream.session(&redis, Some(INITIAL)).await?;
     let auth = Authorization(Mode::Refresh(session.clone()));
-    assert_eq!(auth.header().await, Err(Failure::Unavailable));
-    assert_eq!(auth.header().await, Err(Failure::Unavailable));
+    assert_eq!(auth.header(None).await, Err(Failure::Unavailable));
+    assert_eq!(auth.header(None).await, Err(Failure::Unavailable));
     assert_eq!(
         upstream.remaining().await,
         1,
         "temporary failures must be backed off"
     );
-    assert_eq!(
-        session
-            .lock()
-            .await
-            .store
-            .load()?
-            .and_then(|r| r.refresh_token)
-            .as_deref(),
-        Some(INITIAL)
-    );
+    let fields = session.lock().await.store.fields().await?;
+    assert_eq!(fields["refresh_token"], INITIAL);
+    assert!(fields["claim"].is_empty());
     session.lock().await.retry_at = Instant::now();
-    assert_eq!(auth.header().await, Err(Failure::Reauthorize));
-    assert!(
-        session
-            .lock()
-            .await
-            .store
-            .load()?
-            .context("expected session marker")?
-            .refresh_token
-            .is_none()
-    );
+    assert_eq!(auth.header(None).await, Err(Failure::Reauthorize));
+    assert!(session.lock().await.store.fields().await?["refresh_token"].is_empty());
     drop(auth);
     drop(session);
 
-    let resumed = Authorization(Mode::Refresh(upstream.session(dir.path(), Some(INITIAL))?));
-    assert_eq!(resumed.header().await, Err(Failure::Reauthorize));
+    let resumed = upstream.session(&redis, Some(INITIAL)).await?;
+    let auth = Authorization(Mode::Refresh(resumed.clone()));
+    assert_eq!(auth.header(None).await, Err(Failure::Reauthorize));
+    resumed.lock().await.store.delete().await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn saves_rotation_even_if_the_requester_disconnects() -> Result<()> {
+#[ignore = "requires a test Redis database at MODX_TEST_REDIS_URL"]
+async fn serializes_refreshes_across_servers_even_if_the_caller_disconnects() -> Result<()> {
+    let redis = TestRedis::from_env()?;
     let arrived = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
-    let mut step = Step::success(INITIAL, "access", "rotated");
+    let mut step = Step::success(INITIAL, "access-1", "rotated-1");
     step.pause = Some((arrived.clone(), resume.clone()));
-    let upstream = MockEndpoint::start([step]).await?;
-    let dir = private_dir()?;
-    let session = upstream.session(dir.path(), Some(INITIAL))?;
+    let upstream = MockEndpoint::start(
+        &redis.client_id,
+        [step, Step::success("rotated-1", "access-2", "rotated-2")],
+    )
+    .await?;
+    let session = upstream.session(&redis, Some(INITIAL)).await?;
+    let competitor = upstream.session(&redis, None).await?;
     let auth = Authorization(Mode::Refresh(session.clone()));
+    let other = Authorization(Mode::Refresh(competitor.clone()));
     let caller = tokio::spawn({
         let auth = auth.clone();
-        async move { auth.header().await }
+        async move {
+            let invocation = AppState::new(vercel_runtime::LogContext::new(None, None, None));
+            auth.header(Some(&invocation)).await
+        }
     });
     timeout(Duration::from_secs(2), arrived.notified()).await?;
+    assert_eq!(other.header(None).await, Err(Failure::RefreshInProgress));
+    assert_eq!(upstream.remaining().await, 1);
     caller.abort();
     let _ = caller.await;
     resume.notify_one();
     auth.close().await?;
     assert_eq!(
-        session
-            .lock()
-            .await
-            .store
-            .load()?
-            .and_then(|r| r.refresh_token)
-            .as_deref(),
-        Some("rotated")
+        session.lock().await.store.fields().await?["refresh_token"],
+        "rotated-1"
     );
+    competitor.lock().await.retry_at = Instant::now();
+    assert_eq!(
+        other.header(None).await,
+        Ok(HeaderValue::from_static("Bearer access-2"))
+    );
+    assert_eq!(upstream.remaining().await, 0);
+    session.lock().await.store.delete().await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a test Redis database at MODX_TEST_REDIS_URL"]
+async fn an_uncertain_exchange_leaves_a_claim_and_does_not_replay_the_token() -> Result<()> {
+    let redis = TestRedis::from_env()?;
+    let step = Step {
+        refresh_token: INITIAL,
+        status: StatusCode::OK,
+        body: json!({"access_token":"missing-replacement"}),
+        pause: None,
+    };
+    let upstream = MockEndpoint::start(&redis.client_id, [step]).await?;
+    let session = upstream.session(&redis, Some(INITIAL)).await?;
+    let auth = Authorization(Mode::Refresh(session.clone()));
+    assert_eq!(auth.header(None).await, Err(Failure::RefreshUncertain));
+    drop(auth);
+    drop(session);
+
+    let resumed = upstream.session(&redis, Some(INITIAL)).await?;
+    let fields = resumed.lock().await.store.fields().await?;
+    assert_eq!(fields["refresh_token"], INITIAL);
+    assert!(!fields["claim"].is_empty());
+    let auth = Authorization(Mode::Refresh(resumed.clone()));
+    assert_eq!(auth.header(None).await, Err(Failure::RefreshInProgress));
+    resumed.lock().await.store.delete().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a test Redis database at MODX_TEST_REDIS_URL"]
+async fn redis_commit_is_owner_checked_and_idempotent() -> Result<()> {
+    let redis = TestRedis::from_env()?;
+    let store = Store::open_for_test(&redis.url, &redis.client_id, Some(INITIAL)).await?;
+    let attempt = store.prepare_claim().await?;
+    assert!(matches!(store.claim(&attempt).await?, Claim::Acquired(token) if token == INITIAL));
+    assert!(matches!(store.claim(&attempt).await?, Claim::Acquired(token) if token == INITIAL));
+    assert!(!store.finish(Uuid::new_v4(), &Update::Revoke).await?);
+    assert!(
+        store
+            .finish(attempt.owner, &Update::Rotate("rotated".into()))
+            .await?
+    );
+    assert!(
+        store
+            .finish(attempt.owner, &Update::Rotate("stale-retry".into()))
+            .await?
+    );
+    assert!(matches!(store.claim(&attempt).await?, Claim::Changed));
+    let fresh = store.prepare_claim().await?;
+    assert!(matches!(store.claim(&fresh).await?, Claim::Acquired(token) if token == "rotated"));
+    assert!(store.finish(fresh.owner, &Update::Keep).await?);
+    assert!(matches!(store.claim(&attempt).await?, Claim::Changed));
+    assert_eq!(store.fields().await?["refresh_token"], "rotated");
+    store.delete().await?;
+    Ok(())
+}
+
+struct TestRedis {
+    url: String,
+    client_id: String,
+}
+
+impl TestRedis {
+    fn from_env() -> Result<Self> {
+        Ok(Self {
+            url: env::var("MODX_TEST_REDIS_URL")
+                .context("Set MODX_TEST_REDIS_URL to a test Redis database")?,
+            client_id: format!("oaiapp_modx_test_{}", Uuid::new_v4().simple()),
+        })
+    }
 }
 
 struct Step {
@@ -198,11 +319,12 @@ struct MockEndpoint {
 }
 
 impl MockEndpoint {
-    async fn start(steps: impl IntoIterator<Item = Step>) -> Result<Self> {
+    async fn start(client_id: &str, steps: impl IntoIterator<Item = Step>) -> Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let endpoint = Url::parse(&format!("http://{}/token", listener.local_addr()?))?;
         let steps = Arc::new(Mutex::new(steps.into_iter().collect::<VecDeque<_>>()));
         let expected = steps.clone();
+        let client_id = client_id.to_owned();
         let router = Router::new().route(
             "/token",
             post(move |body: Bytes| async move {
@@ -214,7 +336,7 @@ impl MockEndpoint {
                 let form: BTreeMap<_, _> = url::form_urlencoded::parse(&body).collect();
                 assert_eq!(form.len(), 4);
                 assert_eq!(form["grant_type"], "refresh_token");
-                assert_eq!(form["client_id"], ID);
+                assert_eq!(form["client_id"], client_id);
                 assert_eq!(form["refresh_token"], step.refresh_token);
                 assert_eq!(form["resource"], RESOURCE);
                 if let Some((arrived, resume)) = step.pause {
@@ -228,18 +350,14 @@ impl MockEndpoint {
         Ok(Self { endpoint, steps })
     }
 
-    fn session(&self, dir: &Path, token: Option<&str>) -> Result<Arc<Mutex<Session>>> {
+    async fn session(&self, redis: &TestRedis, token: Option<&str>) -> Result<Arc<Mutex<Session>>> {
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()?;
-        Ok(Arc::new(Mutex::new(Session::open(
-            dir,
-            ID,
-            token.map(str::to_owned),
-            http,
-            self.endpoint.clone(),
-        )?)))
+        let store = Store::open_for_test(&redis.url, &redis.client_id, token).await?;
+        let session = Session::new(store, http, self.endpoint.clone());
+        Ok(Arc::new(Mutex::new(session)))
     }
 
     async fn remaining(&self) -> usize {

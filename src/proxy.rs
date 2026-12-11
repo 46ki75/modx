@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
     extract::{Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header, uri::Authority},
@@ -19,8 +19,11 @@ use axum::{
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use tokio::signal::unix::{SignalKind, signal};
+use tower::ServiceBuilder;
 use url::Url;
+use vercel_runtime::{AppState, axum::VercelLayer};
 
+pub use auth::seed_redis;
 use auth::{Authorization, Failure, PROXY_TOKEN};
 
 const PATH: &str = "/v1/responses";
@@ -37,29 +40,36 @@ struct Proxy {
     authorization: Authorization,
 }
 
-pub(super) async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()> {
+impl Proxy {
+    fn new(authorization: Authorization) -> Result<Self> {
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(120))
+                .build()
+                .context("Cannot initialize the Responses HTTP client")?,
+            upstream: Url::parse(&format!("{}/responses", super::RESOURCE))?,
+            authorization,
+        })
+    }
+}
+
+/// Serves the inference proxy as a standalone HTTP server.
+pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()> {
     ensure!(
         !disable_client_auth || address.ip().is_loopback(),
         "--dangerously-disable-client-auth requires a loopback address"
     );
-    let mut settings = auth::load_settings()?;
+    let mut settings = auth::load_process_settings()?;
     let token = settings.remove(PROXY_TOKEN);
     let client_auth = if disable_client_auth {
         ClientAuth::LoopbackWithoutKey
     } else {
         ClientAuth::ApiKey(ProxyKey::new(token)?)
     };
-    let authorization = Authorization::from_settings(settings)?;
-    let proxy = Proxy {
-        http: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(120))
-            .build()
-            .context("Cannot initialize the Responses HTTP client")?,
-        upstream: Url::parse(&format!("{}/responses", super::RESOURCE))?,
-        authorization: authorization.clone(),
-    };
+    let proxy = Proxy::new(Authorization::from_settings(settings).await?)?;
+    let authorization = proxy.authorization.clone();
     let mut interrupt =
         signal(SignalKind::interrupt()).context("Cannot register SIGINT handler")?;
     let mut terminate =
@@ -87,6 +97,30 @@ pub(super) async fn serve(address: SocketAddr, disable_client_auth: bool) -> Res
     result
 }
 
+/// Runs the inference proxy under Vercel's native Functions runtime.
+pub async fn serve_vercel() -> Result<()> {
+    let mut settings = auth::load_process_settings()?;
+    let key = ProxyKey::new(settings.remove(PROXY_TOKEN))?;
+    let proxy = Proxy::new(Authorization::from_settings(settings).await?)?;
+    let authorization = proxy.authorization.clone();
+    let service = ServiceBuilder::new()
+        .map_request(
+            |(state, mut request): (AppState, vercel_runtime::Request)| {
+                // VercelLayer converts the body but drops the separate invocation state.
+                request.extensions_mut().insert(state.clone());
+                (state, request)
+            },
+        )
+        .layer(VercelLayer::new())
+        .service(router(proxy, ClientAuth::ApiKey(key)));
+    let result = vercel_runtime::run(service)
+        .await
+        .map_err(anyhow::Error::from_boxed)
+        .context("Vercel runtime failed");
+    authorization.close().await?;
+    result
+}
+
 #[derive(Clone)]
 enum ClientAuth {
     ApiKey(ProxyKey),
@@ -98,7 +132,9 @@ struct ProxyKey(HeaderValue);
 
 impl ProxyKey {
     fn new(token: Option<String>) -> Result<Self> {
-        let token = token.context("MODX_PROXY_TOKEN is required; set a separate proxy API key in the environment or in .env")?;
+        let token = token.context(
+            "MODX_PROXY_TOKEN is required; set a separate proxy API key in the process environment",
+        )?;
         ensure!(
             token.len() >= 32 && token.bytes().all(|byte| byte.is_ascii_graphic()),
             "MODX_PROXY_TOKEN must be at least 32 printable ASCII characters without spaces"
@@ -175,6 +211,7 @@ fn router(proxy: Proxy, auth: ClientAuth) -> Router {
 
 async fn responses(
     State(proxy): State<Arc<Proxy>>,
+    vercel: Option<Extension<AppState>>,
     body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> Response {
     let mut request = match body {
@@ -199,7 +236,7 @@ async fn responses(
         }
     }
 
-    match upstream_response(&proxy, &request).await {
+    match upstream_response(&proxy, &request, vercel.as_deref()).await {
         Ok(response) => passthrough(response),
         Err(error) => error,
     }
@@ -208,8 +245,13 @@ async fn responses(
 async fn upstream_response(
     proxy: &Proxy,
     request: &Map<String, Value>,
+    vercel: Option<&AppState>,
 ) -> Result<reqwest::Response, Response> {
-    let authorization = proxy.authorization.header().await.map_err(auth_error)?;
+    let authorization = proxy
+        .authorization
+        .header(vercel)
+        .await
+        .map_err(auth_error)?;
     match proxy
         .http
         .post(proxy.upstream.clone())
@@ -261,12 +303,12 @@ fn auth_error(error: Failure) -> Response {
         Failure::Reauthorize => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "The ChatGPT session has expired or been revoked. Run modx login and update your credentials.",
+            "The ChatGPT session has expired or been revoked. Run modx login | modx redis and restart the proxy.",
         ),
         Failure::InvalidClient => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "OpenAI rejected the OAuth client ID. Check MODX_CLIENT_ID.",
+            "OpenAI rejected the stored OAuth client ID. Run modx login | modx redis and restart the proxy.",
         ),
         Failure::MissingPlanPermission => (
             StatusCode::FORBIDDEN,
@@ -281,7 +323,17 @@ fn auth_error(error: Failure) -> Response {
         Failure::Storage => (
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
-            "Could not save the rotated refresh token. Check the session directory.",
+            "Redis OAuth session storage is unavailable.",
+        ),
+        Failure::RefreshInProgress => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "Another refresh is in progress. Retry shortly. If it was interrupted, run modx login | modx redis and restart the proxy.",
+        ),
+        Failure::RefreshUncertain => (
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Could not confirm token rotation. Run modx login | modx redis and restart the proxy.",
         ),
     };
     api_error(status, kind, message)

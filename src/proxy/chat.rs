@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, convert::Infallible, pin::pin, sync::Arc};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{State, rejection::JsonRejection},
     http::{StatusCode, header},
     response::{IntoResponse, Response, Sse, sse::Event},
@@ -13,6 +13,7 @@ use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use vercel_runtime::AppState;
 
 use super::{Proxy, api_error, passthrough, response_headers, upstream_response};
 
@@ -28,6 +29,7 @@ pub(super) fn router() -> Router<Arc<Proxy>> {
 
 async fn completions(
     State(proxy): State<Arc<Proxy>>,
+    vercel: Option<Extension<AppState>>,
     body: Result<Json<request::ChatRequest>, JsonRejection>,
 ) -> Response {
     let request = match body {
@@ -50,7 +52,7 @@ async fn completions(
             );
         }
     };
-    let upstream = match upstream_response(&proxy, &request.request).await {
+    let upstream = match upstream_response(&proxy, &request.request, vercel.as_deref()).await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => return passthrough(response),
         Err(error) => return error,
