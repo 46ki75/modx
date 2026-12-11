@@ -1,0 +1,33 @@
+[package]
+name = "modx"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+default-run = "modx"
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+clap = { workspace = true, features = ["derive"] }
+open.workspace = true
+openidconnect = { workspace = true, features = ["reqwest", "timing-resistant-secret-traits"] }
+reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+url.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+async-stream.workspace = true
+eventsource-stream.workspace = true
+futures-util.workspace = true
+redis = { workspace = true, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+subtle.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

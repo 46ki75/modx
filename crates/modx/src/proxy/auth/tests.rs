@@ -187,19 +187,25 @@ async fn serializes_refreshes_across_servers_even_if_the_caller_disconnects() ->
     let competitor = upstream.session(&redis, None).await?;
     let auth = Authorization(Mode::Refresh(session.clone()));
     let other = Authorization(Mode::Refresh(competitor.clone()));
+    let (scheduled, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    let spawner = RefreshSpawner::new(move |task| {
+        let _ = scheduled.send(task);
+    });
     let caller = tokio::spawn({
         let auth = auth.clone();
-        async move {
-            let invocation = AppState::new(vercel_runtime::LogContext::new(None, None, None));
-            auth.header(Some(&invocation)).await
-        }
+        async move { auth.header(Some(&spawner)).await }
     });
+    let task = timeout(Duration::from_secs(2), tasks.recv())
+        .await?
+        .context("Refresh must be handed off to the host")?;
+    let refresh = tokio::spawn(task);
     timeout(Duration::from_secs(2), arrived.notified()).await?;
     assert_eq!(other.header(None).await, Err(Failure::RefreshInProgress));
     assert_eq!(upstream.remaining().await, 1);
     caller.abort();
     let _ = caller.await;
     resume.notify_one();
+    timeout(Duration::from_secs(2), refresh).await??;
     auth.close().await?;
     assert_eq!(
         session.lock().await.store.fields().await?["refresh_token"],

@@ -1,0 +1,22 @@
+[package]
+name = "modx-vercel"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "bridge"
+path = "../../api/bridge.rs"
+
+[target.'cfg(unix)'.dependencies]
+anyhow.workspace = true
+modx.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower = { workspace = true, features = ["util"] }
+vercel_runtime = { workspace = true, features = ["axum"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

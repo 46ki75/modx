@@ -46,13 +46,6 @@ enum Command {
         #[arg(long)]
         dangerously_disable_client_auth: bool,
     },
-    /// Run the proxy through the Vercel Functions runtime. Does not deploy it.
-    ///
-    /// Reads the process environment, not .env. MODX_PROXY_TOKEN is required.
-    /// For automatic refresh, reads the active session imported by modx redis
-    /// from REDIS_URL or KV_URL. For local testing, set VERCEL_DEV_PORT.
-    #[cfg(unix)]
-    Vercel,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -73,8 +66,6 @@ async fn main() -> ExitCode {
             )
             .await
         }
-        #[cfg(unix)]
-        Command::Vercel => modx::serve_vercel().await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -16,12 +16,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use tokio::signal::unix::{SignalKind, signal};
-use tower::ServiceBuilder;
 use url::Url;
-use vercel_runtime::{AppState, axum::VercelLayer};
 
 pub use auth::seed_redis;
 use auth::{Authorization, Failure, PROXY_TOKEN};
@@ -55,21 +54,69 @@ impl Proxy {
     }
 }
 
+/// Schedules refresh work independently of the lifetime of the client request.
+///
+/// Hosts can put this in a request extension. Without one, the proxy uses Tokio.
+#[derive(Clone)]
+pub struct RefreshSpawner(Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>);
+
+impl RefreshSpawner {
+    /// Wraps a scheduler that starts the task and keeps it alive after a disconnect.
+    pub fn new(spawn: impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(spawn))
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        (self.0)(Box::pin(task));
+    }
+}
+
+/// The proxy router and its shared OAuth state.
+pub struct InferenceProxy {
+    router: Router,
+    authorization: Authorization,
+}
+
+impl InferenceProxy {
+    /// Loads settings from the environment and requires a downstream API key.
+    pub async fn from_env() -> Result<Self> {
+        Self::configured(false).await
+    }
+
+    async fn configured(disable_client_auth: bool) -> Result<Self> {
+        let mut settings = auth::load_process_settings()?;
+        let token = settings.remove(PROXY_TOKEN);
+        let client_auth = if disable_client_auth {
+            ClientAuth::LoopbackWithoutKey
+        } else {
+            ClientAuth::ApiKey(ProxyKey::new(token)?)
+        };
+        let proxy = Proxy::new(Authorization::from_settings(settings).await?)?;
+        let authorization = proxy.authorization.clone();
+        Ok(Self {
+            router: router(proxy, client_auth),
+            authorization,
+        })
+    }
+
+    /// Returns a router sharing this instance's token cache and refresh state.
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+
+    /// Lets an in-flight token rotation finish before the host runtime stops.
+    pub async fn close(&self) -> Result<()> {
+        self.authorization.close().await
+    }
+}
+
 /// Serves the inference proxy as a standalone HTTP server.
 pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()> {
     ensure!(
         !disable_client_auth || address.ip().is_loopback(),
         "--dangerously-disable-client-auth requires a loopback address"
     );
-    let mut settings = auth::load_process_settings()?;
-    let token = settings.remove(PROXY_TOKEN);
-    let client_auth = if disable_client_auth {
-        ClientAuth::LoopbackWithoutKey
-    } else {
-        ClientAuth::ApiKey(ProxyKey::new(token)?)
-    };
-    let proxy = Proxy::new(Authorization::from_settings(settings).await?)?;
-    let authorization = proxy.authorization.clone();
+    let proxy = InferenceProxy::configured(disable_client_auth).await?;
     let mut interrupt =
         signal(SignalKind::interrupt()).context("Cannot register SIGINT handler")?;
     let mut terminate =
@@ -88,36 +135,11 @@ pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()>
     eprintln!("Serving POST http://{bound}{PATH}");
     eprintln!("Serving POST http://{bound}{}", chat::PATH);
     let result = tokio::select! {
-        result = axum::serve(listener, router(proxy, client_auth)) => result.context("Responses server failed"),
+        result = axum::serve(listener, proxy.router()) => result.context("Responses server failed"),
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
     };
-    // Let any in-flight token rotation finish before the runtime stops.
-    authorization.close().await?;
-    result
-}
-
-/// Runs the inference proxy under Vercel's native Functions runtime.
-pub async fn serve_vercel() -> Result<()> {
-    let mut settings = auth::load_process_settings()?;
-    let key = ProxyKey::new(settings.remove(PROXY_TOKEN))?;
-    let proxy = Proxy::new(Authorization::from_settings(settings).await?)?;
-    let authorization = proxy.authorization.clone();
-    let service = ServiceBuilder::new()
-        .map_request(
-            |(state, mut request): (AppState, vercel_runtime::Request)| {
-                // VercelLayer converts the body but drops the separate invocation state.
-                request.extensions_mut().insert(state.clone());
-                (state, request)
-            },
-        )
-        .layer(VercelLayer::new())
-        .service(router(proxy, ClientAuth::ApiKey(key)));
-    let result = vercel_runtime::run(service)
-        .await
-        .map_err(anyhow::Error::from_boxed)
-        .context("Vercel runtime failed");
-    authorization.close().await?;
+    proxy.close().await?;
     result
 }
 
@@ -211,7 +233,7 @@ fn router(proxy: Proxy, auth: ClientAuth) -> Router {
 
 async fn responses(
     State(proxy): State<Arc<Proxy>>,
-    vercel: Option<Extension<AppState>>,
+    refresh: Option<Extension<RefreshSpawner>>,
     body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> Response {
     let mut request = match body {
@@ -236,7 +258,7 @@ async fn responses(
         }
     }
 
-    match upstream_response(&proxy, &request, vercel.as_deref()).await {
+    match upstream_response(&proxy, &request, refresh.as_deref()).await {
         Ok(response) => passthrough(response),
         Err(error) => error,
     }
@@ -245,11 +267,11 @@ async fn responses(
 async fn upstream_response(
     proxy: &Proxy,
     request: &Map<String, Value>,
-    vercel: Option<&AppState>,
+    refresh: Option<&RefreshSpawner>,
 ) -> Result<reqwest::Response, Response> {
     let authorization = proxy
         .authorization
-        .header(vercel)
+        .header(refresh)
         .await
         .map_err(auth_error)?;
     match proxy

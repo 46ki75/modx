@@ -1503,9 +1503,19 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
- "tower",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "modx-vercel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "modx",
+ "tempfile",
+ "tokio",
+ "tower",
  "vercel_runtime",
 ]
 

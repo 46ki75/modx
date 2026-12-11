@@ -13,9 +13,8 @@ use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vercel_runtime::AppState;
 
-use super::{Proxy, api_error, passthrough, response_headers, upstream_response};
+use super::{Proxy, RefreshSpawner, api_error, passthrough, response_headers, upstream_response};
 
 mod request;
 #[cfg(test)]
@@ -29,7 +28,7 @@ pub(super) fn router() -> Router<Arc<Proxy>> {
 
 async fn completions(
     State(proxy): State<Arc<Proxy>>,
-    vercel: Option<Extension<AppState>>,
+    refresh: Option<Extension<RefreshSpawner>>,
     body: Result<Json<request::ChatRequest>, JsonRejection>,
 ) -> Response {
     let request = match body {
@@ -52,7 +51,7 @@ async fn completions(
             );
         }
     };
-    let upstream = match upstream_response(&proxy, &request.request, vercel.as_deref()).await {
+    let upstream = match upstream_response(&proxy, &request.request, refresh.as_deref()).await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => return passthrough(response),
         Err(error) => return error,

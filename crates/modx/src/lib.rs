@@ -42,7 +42,7 @@ mod proxy;
 mod tests;
 
 #[cfg(unix)]
-pub use proxy::{seed_redis, serve, serve_vercel};
+pub use proxy::{InferenceProxy, RefreshSpawner, seed_redis, serve};
 
 #[derive(Serialize)]
 struct Credentials {

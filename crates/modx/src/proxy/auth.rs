@@ -17,11 +17,12 @@ use tokio::{
 };
 use url::Url;
 use uuid::Uuid;
-use vercel_runtime::AppState;
 
 use store::{Attempt, Claim, Seed, Store, Update};
 
+use super::RefreshSpawner;
 use crate::{ISSUER, PLAN_SCOPE, RESOURCE};
+
 const ACCESS_TOKEN: &str = "MODX_ACCESS_TOKEN";
 pub(super) const PROXY_TOKEN: &str = "MODX_PROXY_TOKEN";
 const REDIS_URL: &str = "REDIS_URL";
@@ -71,7 +72,10 @@ impl Authorization {
         )))
     }
 
-    pub(super) async fn header(&self, vercel: Option<&AppState>) -> Result<HeaderValue, Failure> {
+    pub(super) async fn header(
+        &self,
+        spawner: Option<&RefreshSpawner>,
+    ) -> Result<HeaderValue, Failure> {
         match &self.0 {
             Mode::Static(header) => Ok(header.clone()),
             Mode::Refresh(session) => {
@@ -85,8 +89,8 @@ impl Authorization {
                     let result = session.lock().await.header().await;
                     let _ = send.send(result);
                 };
-                if let Some(vercel) = vercel {
-                    vercel.wait_until(refresh);
+                if let Some(spawner) = spawner {
+                    spawner.spawn(refresh);
                 } else {
                     drop(tokio::spawn(refresh));
                 }
