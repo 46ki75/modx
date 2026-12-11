@@ -1,3 +1,5 @@
+min_version = "2026.12.5"
+
 [env]
 _.file = { path = [".env", ".env.local"], redact = true }
 
@@ -9,6 +11,8 @@ locked = true
 
 [tools]
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.145"
+"aqua:zizmorcore/zizmor" = "1.33.1"
+"github:jdx/jactionlint" = "2.7.1"
 
 [tasks.fmt]
 run = "cargo fmt --all"
@@ -19,12 +23,21 @@ run = "cargo fmt --all -- --check"
 [tasks.lint]
 run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 
+[tasks."lint:actions"]
+run = [
+  "jactionlint --profile correctness --no-online --shellcheck= --pyflakes=",
+  "zizmor --offline --strict-collection .github/workflows",
+]
+
 [tasks.test]
-run = "cargo nextest run --locked --workspace"
+run = [
+  "cargo nextest run --locked --workspace",
+  "cargo test --locked --workspace --doc",
+]
 
 [tasks."test:redis"]
 description = "Test refresh rotation against MODX_TEST_REDIS_URL (use a test Redis database)"
 run = "cargo nextest run --locked --workspace --run-ignored only -E 'test(proxy::auth::tests)'"
 
 [tasks.check]
-depends = ["fmt-check", "lint", "test"]
+depends = ["fmt-check", "lint", "lint:actions", "test"]
