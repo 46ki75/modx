@@ -1,0 +1,14 @@
+[licenses]
+allow = [
+  "ISC",
+  "MIT",
+  "Apache-2.0",
+  "Unicode-3.0",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CDLA-Permissive-2.0",
+]
+exceptions = [
+  { crate = "modx", allow = ["AGPL-3.0-only"] },
+  { crate = "modx-vercel", allow = ["AGPL-3.0-only"] },
+]
