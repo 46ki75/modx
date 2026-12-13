@@ -27,6 +27,9 @@ enum Command {
     Redis,
     /// Serve /v1/responses and /v1/chat/completions over HTTP.
     ///
+    /// Invocation logs include the source IP, endpoint, model, and reasoning effort.
+    /// Set RUST_LOG=modx=warn to suppress them.
+    ///
     /// Set MODX_PROXY_TOKEN to a separate API key in the process environment.
     /// Clients send it as an Authorization bearer token unless
     /// --dangerously-disable-client-auth is used.
@@ -60,6 +63,13 @@ async fn main() -> ExitCode {
             port,
             dangerously_disable_client_auth,
         } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "modx=info".into()),
+                )
+                .with_writer(std::io::stderr)
+                .init();
             modx::serve(
                 std::net::SocketAddr::new(address, port),
                 dangerously_disable_client_auth,
