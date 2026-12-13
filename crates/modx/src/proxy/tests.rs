@@ -41,7 +41,11 @@ impl MockProxy {
             address,
             tasks: [
                 tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await }),
-                tokio::spawn(async move { axum::serve(listener, router(proxy, auth)).await }),
+                tokio::spawn(async move {
+                    let service =
+                        router(proxy, auth).into_make_service_with_connect_info::<SocketAddr>();
+                    axum::serve(listener, service).await
+                }),
             ],
         })
     }
@@ -63,6 +67,86 @@ impl Drop for MockProxy {
             task.abort();
         }
     }
+}
+
+#[tokio::test]
+async fn invocation_uses_the_host_ip_extension_but_not_raw_headers() -> Result<()> {
+    let (mut parts, _) = Request::builder()
+        .header("x-vercel-forwarded-for", "192.0.2.1")
+        .body(())?
+        .into_parts();
+    let invocation = Invocation::from_request_parts(&mut parts, &()).await?;
+    assert_eq!(invocation.source_ip, None);
+
+    let ip: IpAddr = "2001:db8::1".parse()?;
+    parts.extensions.insert(ip);
+    let invocation = Invocation::from_request_parts(&mut parts, &()).await?;
+    assert_eq!(invocation.source_ip, Some(ip));
+    Ok(())
+}
+
+#[tokio::test]
+async fn logs_only_invocation_metadata_once_per_upstream_attempt() -> Result<()> {
+    let logs = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(logs.reopen()?)
+        .with_env_filter("modx=info")
+        .finish();
+    // With only one dispatcher, tracing can cache a parallel test thread's lack
+    // of interest when that thread reaches the shared callsite first.
+    let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let upstream = Router::new().route(PATH, post(|| async { StatusCode::TOO_MANY_REQUESTS }));
+    let proxy = MockProxy::start(upstream).await?;
+
+    let rejected = proxy.post(PATH).json(&json!({"store":true})).send().await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    for (path, body) in [
+        (
+            PATH,
+            json!({"model":"one", "input":"private", "reasoning":{"effort":"high"}}),
+        ),
+        (
+            chat::PATH,
+            json!({
+                "model":"two", "messages":[{"role":"user", "content":"private"}],
+                "reasoning_effort":"low"
+            }),
+        ),
+        (PATH, json!({"model":"three"})),
+        (
+            PATH,
+            json!({"model":"bad\nlabel", "reasoning":{"effort":"a".repeat(257)}}),
+        ),
+    ] {
+        let response = proxy
+            .post(path)
+            .header("x-vercel-forwarded-for", "192.0.2.1")
+            .header("x-forwarded-for", "192.0.2.2")
+            .query(&[("key", "private")])
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    let output = std::fs::read_to_string(logs.path())?;
+    let mut lines = output.lines();
+    for mut expected in [
+        json!({"endpoint":PATH, "model":"one", "reasoning_effort":"high"}),
+        json!({"endpoint":chat::PATH, "model":"two", "reasoning_effort":"low"}),
+        json!({"endpoint":PATH, "model":"three"}),
+        json!({"endpoint":PATH}),
+    ] {
+        expected["message"] = json!("inference");
+        expected["source_ip"] = json!("127.0.0.1");
+        let event: Value = serde_json::from_str(lines.next().context("missing invocation")?)?;
+        assert_eq!(event["level"], "INFO");
+        assert_eq!(event["fields"], expected);
+    }
+    assert_eq!(lines.next(), None);
+    Ok(())
 }
 
 #[tokio::test]

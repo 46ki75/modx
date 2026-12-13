@@ -11,9 +11,11 @@ path = "../../api/bridge.rs"
 
 [target.'cfg(unix)'.dependencies]
 anyhow.workspace = true
+axum.workspace = true
 modx.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 tower = { workspace = true, features = ["util"] }
+tracing-subscriber = { workspace = true, features = ["json"] }
 vercel_runtime = { workspace = true, features = ["axum"] }
 
 [target.'cfg(unix)'.dev-dependencies]

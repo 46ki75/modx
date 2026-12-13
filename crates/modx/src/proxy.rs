@@ -1,6 +1,7 @@
 //! A single-user streaming Responses proxy over HTTP.
 
 use std::{
+    convert::Infallible,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -8,10 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     body::Body,
-    extract::{Request, State, rejection::JsonRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header, uri::Authority},
+    extract::{ConnectInfo, FromRequestParts, Request, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
@@ -100,6 +101,9 @@ impl InferenceProxy {
     }
 
     /// Returns a router sharing this instance's token cache and refresh state.
+    ///
+    /// Invocation logs use `ConnectInfo<SocketAddr>` or, if absent, an `IpAddr`
+    /// request extension supplied by a trusted host.
     pub fn router(&self) -> Router {
         self.router.clone()
     }
@@ -134,8 +138,11 @@ pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()>
     let bound = listener.local_addr()?;
     eprintln!("Serving POST http://{bound}{PATH}");
     eprintln!("Serving POST http://{bound}{}", chat::PATH);
+    let service = proxy
+        .router()
+        .into_make_service_with_connect_info::<SocketAddr>();
     let result = tokio::select! {
-        result = axum::serve(listener, proxy.router()) => result.context("Responses server failed"),
+        result = axum::serve(listener, service) => result.context("Responses server failed"),
         _ = interrupt.recv() => Ok(()),
         _ = terminate.recv() => Ok(()),
     };
@@ -231,9 +238,30 @@ fn router(proxy: Proxy, auth: ClientAuth) -> Router {
         .with_state(Arc::new(proxy))
 }
 
+struct Invocation {
+    source_ip: Option<IpAddr>,
+    refresh: Option<RefreshSpawner>,
+}
+
+impl<S: Sync> FromRequestParts<S> for Invocation {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let source_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.ip())
+            .or_else(|| parts.extensions.get::<IpAddr>().copied());
+        Ok(Self {
+            source_ip,
+            refresh: parts.extensions.get::<RefreshSpawner>().cloned(),
+        })
+    }
+}
+
 async fn responses(
     State(proxy): State<Arc<Proxy>>,
-    refresh: Option<Extension<RefreshSpawner>>,
+    invocation: Invocation,
     body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> Response {
     let mut request = match body {
@@ -258,7 +286,7 @@ async fn responses(
         }
     }
 
-    match upstream_response(&proxy, &request, refresh.as_deref()).await {
+    match upstream_response(&proxy, PATH, &request, invocation).await {
         Ok(response) => passthrough(response),
         Err(error) => error,
     }
@@ -266,14 +294,25 @@ async fn responses(
 
 async fn upstream_response(
     proxy: &Proxy,
+    endpoint: &'static str,
     request: &Map<String, Value>,
-    refresh: Option<&RefreshSpawner>,
+    invocation: Invocation,
 ) -> Result<reqwest::Response, Response> {
     let authorization = proxy
         .authorization
-        .header(refresh)
+        .header(invocation.refresh.as_ref())
         .await
         .map_err(auth_error)?;
+    tracing::info!(
+        source_ip = invocation.source_ip.map(tracing::field::display),
+        endpoint,
+        model = request.get("model").and_then(log_label),
+        reasoning_effort = request
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(log_label),
+        "inference"
+    );
     match proxy
         .http
         .post(proxy.upstream.clone())
@@ -294,6 +333,13 @@ async fn upstream_response(
             "Could not reach OpenAI",
         )),
     }
+}
+
+// Both labels are arbitrary client input; keep log records bounded and single-line.
+fn log_label(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| {
+        !s.is_empty() && s.len() <= 256 && s.bytes().all(|byte| byte.is_ascii_graphic())
+    })
 }
 
 fn passthrough(upstream: reqwest::Response) -> Response {
