@@ -7,7 +7,7 @@ publish = false
 
 [[bin]]
 name = "bridge"
-path = "../../api/bridge.rs"
+path = "api/bridge.rs"
 
 [target.'cfg(unix)'.dependencies]
 anyhow.workspace = true
