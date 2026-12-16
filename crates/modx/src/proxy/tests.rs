@@ -242,6 +242,53 @@ async fn proxies_sse_and_errors_over_tcp_with_a_separate_bearer() -> Result<()> 
 }
 
 #[tokio::test]
+async fn adapters_decode_responses_sse_without_a_content_type() -> Result<()> {
+    let upstream = Router::new().route(
+        PATH,
+        post(|| async {
+            let mut response = json!({"id":"resp_1", "model":"test-model", "created_at":1});
+            let created = json!({"type":"response.created", "response":response});
+            response["output"] =
+                json!([{"type":"message","content":[{"type":"output_text","text":"hello"}]}]);
+            let done = json!({"type":"response.completed", "response":response});
+            // A bare Body, unlike a String response, does not set Content-Type.
+            Body::from(format!("data: {created}\n\n{FIRST}data: {done}\n\n"))
+        }),
+    );
+    let proxy = MockProxy::start(upstream).await?;
+    let mut request = json!({"model":"test-model", "messages":[{"role":"user","content":"Hi"}]});
+    let chat = proxy
+        .post(chat::PATH)
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        chat.json::<Value>().await?["choices"][0]["message"]["content"],
+        "hello"
+    );
+
+    request["max_tokens"] = json!(4096);
+    request["stream"] = json!(true);
+    let response = proxy
+        .post(messages::PATH)
+        .query(&[("beta", "true")])
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    let body = response.text().await?;
+    assert!(body.contains("event: message_start"));
+    assert!(body.contains(r#""text":"hello""#));
+    assert!(body.contains("event: message_stop"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn loopback_escape_hatch_accepts_all_routes_without_a_key() -> Result<()> {
     let upstream = Router::new().route(
         PATH,
