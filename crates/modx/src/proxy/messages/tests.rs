@@ -20,7 +20,7 @@ fn input() -> Value {
 
 fn translate(body: Value) -> Result<Value> {
     let request: request::MessageRequest = serde_json::from_value(body)?;
-    Ok(Value::Object(request.translate()?))
+    Ok(Value::Object(request.translate(Vec::new())?))
 }
 
 #[test]
@@ -336,6 +336,31 @@ async fn completes_text_and_overlapping_calls_without_interleaving_blocks() -> R
             assert_eq!(reason, "end_turn");
         }
     }
+    Ok(())
+}
+
+mod threads;
+
+const THREADS_BETA: &str = "message-threads-2026-08-12";
+
+#[tokio::test]
+async fn unconfigured_history_tells_pi_to_retry_statelessly() -> Result<()> {
+    let proxy = MockProxy::start(Router::new()).await?;
+    let mut body = input();
+    body["thread"] = json!({"type":"create"});
+    let response = proxy
+        .post(PATH)
+        .header("anthropic-beta", THREADS_BETA)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let error = response.json::<Value>().await?;
+    assert_eq!(
+        error["error"]["details"]["error_code"],
+        "thread_unsupported_request"
+    );
     Ok(())
 }
 

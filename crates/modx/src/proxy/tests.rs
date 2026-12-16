@@ -19,10 +19,20 @@ pub(super) struct MockProxy {
 impl MockProxy {
     pub(super) async fn start(upstream_app: Router) -> Result<Self> {
         let key = ProxyKey::new(Some(PROXY_SECRET.into()))?;
-        Self::start_with_auth(upstream_app, ClientAuth::ApiKey(key)).await
+        Self::start_with_auth(upstream_app, ClientAuth::ApiKey(key), None).await
     }
 
-    async fn start_with_auth(upstream_app: Router, auth: ClientAuth) -> Result<Self> {
+    pub(super) async fn start_with_history(upstream_app: Router, url: &str) -> Result<Self> {
+        let auth = ClientAuth::ApiKey(ProxyKey::new(Some(PROXY_SECRET.into()))?);
+        let history = history::Store::new(url, &auth)?;
+        Self::start_with_auth(upstream_app, auth, Some(history)).await
+    }
+
+    async fn start_with_auth(
+        upstream_app: Router,
+        auth: ClientAuth,
+        history: Option<history::Store>,
+    ) -> Result<Self> {
         let upstream_listener = bind_tcp((Ipv4Addr::LOCALHOST, 0).into()).await?;
         let upstream = Url::parse(&format!("http://{}{PATH}", upstream_listener.local_addr()?))?;
         let listener = bind_tcp((Ipv4Addr::LOCALHOST, 0).into()).await?;
@@ -35,6 +45,7 @@ impl MockProxy {
             upstream,
             http: client.clone(),
             authorization: Authorization::from_access_token("test-token")?,
+            history,
         };
         Ok(Self {
             client,
@@ -297,7 +308,7 @@ async fn loopback_escape_hatch_accepts_all_routes_without_a_key() -> Result<()> 
             StatusCode::TOO_MANY_REQUESTS
         }),
     );
-    let proxy = MockProxy::start_with_auth(upstream, ClientAuth::LoopbackWithoutKey).await?;
+    let proxy = MockProxy::start_with_auth(upstream, ClientAuth::LoopbackWithoutKey, None).await?;
     for (path, body) in [
         (PATH, json!({"model":"test-model","input":[]})),
         (

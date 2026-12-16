@@ -7,10 +7,15 @@ use futures_util::{Stream, StreamExt};
 use serde_json::{Map, Value, json};
 
 use super::{
-    super::output::{
-        Completion, Content, FunctionCall, Item, StreamError, UpstreamEvent, Usage, events,
+    super::{
+        input,
+        output::{
+            Completion, Content, FunctionCall, Item, StreamError, UpstreamEvent, Usage, completed,
+            events,
+        },
     },
     error_payload,
+    thread::{self, Pending},
 };
 
 enum Block {
@@ -141,7 +146,8 @@ fn usage(usage: Option<Usage>) -> Value {
     result
 }
 
-fn message(id: &str, model: &str) -> Value {
+fn message(id: &str, model: &str, pending: Option<&Pending>) -> Value {
+    let id = pending.map_or(id, Pending::id);
     json!({"id":format!("msg_{id}"),"type":"message","role":"assistant","model":model,
         "content":[],"stop_reason":null,"stop_sequence":null,"usage":usage(None)})
 }
@@ -154,8 +160,46 @@ fn stop_reason(blocks: &[Block]) -> &'static str {
     }
 }
 
-pub(super) fn buffered(response: Completion, model: &str) -> Result<Value, StreamError> {
-    let mut result = message(&response.identity.id, model);
+async fn commit(pending: Option<Pending>, blocks: Vec<Block>) {
+    if let Some(thread) = pending {
+        // Replay only what the client received, not upstream reasoning or item IDs.
+        thread
+            .commit(blocks.into_iter().map(|block| match block {
+                Block::Text(text) => json!({"role":"assistant", "content":text}),
+                Block::Tool { call, .. } => {
+                    input::function_call(call.call_id, call.name, call.arguments)
+                }
+            }))
+            .await;
+    }
+}
+
+pub(super) async fn buffered(
+    upstream: reqwest::Response,
+    model: &str,
+    pending: Option<Pending>,
+) -> Result<Value, StreamError> {
+    let result = completed(upstream)
+        .await
+        .and_then(|response| buffer(response, model, pending.as_ref()));
+    match result {
+        Ok((message, blocks)) => {
+            commit(pending, blocks).await;
+            Ok(message)
+        }
+        Err(error) => {
+            thread::abort(pending).await;
+            Err(error)
+        }
+    }
+}
+
+fn buffer(
+    response: Completion,
+    model: &str,
+    pending: Option<&Pending>,
+) -> Result<(Value, Vec<Block>), StreamError> {
+    let mut result = message(&response.identity.id, model, pending);
     let blocks = blocks(response.output);
     result["content"] = Value::Array(
         blocks
@@ -165,7 +209,7 @@ pub(super) fn buffered(response: Completion, model: &str) -> Result<Value, Strea
     );
     result["stop_reason"] = json!(stop_reason(&blocks));
     result["usage"] = usage(response.usage);
-    Ok(result)
+    Ok((result, blocks))
 }
 
 fn event(name: &'static str, mut body: Value) -> Event {
@@ -206,7 +250,12 @@ impl State {
         Ok(())
     }
 
-    fn accept(&mut self, input: UpstreamEvent, model: &str) -> Result<Vec<Event>, StreamError> {
+    fn accept(
+        &mut self,
+        input: UpstreamEvent,
+        model: &str,
+        pending: Option<&Pending>,
+    ) -> Result<Vec<Event>, StreamError> {
         let mut frames = Vec::new();
         match input {
             UpstreamEvent::Created { response } => {
@@ -215,7 +264,7 @@ impl State {
                 }
                 frames.push(event(
                     "message_start",
-                    json!({"message":message(&response.id, model)}),
+                    json!({"message":message(&response.id, model, pending)}),
                 ));
                 self.id = Some(response.id);
             }
@@ -274,7 +323,7 @@ impl State {
         Ok(frames)
     }
 
-    fn finish(&self, response: Completion, frames: &mut Vec<Event>) -> Result<(), StreamError> {
+    fn finish(&mut self, response: Completion, frames: &mut Vec<Event>) -> Result<(), StreamError> {
         let blocks = blocks(response.output);
         if self.sent.len() > blocks.len() {
             return Err(StreamError::protocol(
@@ -307,6 +356,7 @@ impl State {
             "delta":{"stop_reason":stop_reason(&blocks),"stop_sequence":null},"usage":usage(response.usage)
         })));
         frames.push(event("message_stop", json!({})));
+        self.sent = blocks;
         Ok(())
     }
 }
@@ -320,21 +370,30 @@ fn stream_error(error: StreamError) -> Event {
 pub(super) fn stream(
     upstream: reqwest::Response,
     model: String,
+    mut pending: Option<Pending>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let mut events = pin!(events(upstream));
         let mut state = State::default();
         while let Some(input) = events.next().await {
             let done = matches!(input, Ok(UpstreamEvent::Completed { .. }));
-            match input.and_then(|input| state.accept(input, &model)) {
-                Ok(frames) => for frame in frames { yield Ok(frame); },
+            match input.and_then(|input| state.accept(input, &model, pending.as_ref())) {
+                Ok(frames) => {
+                    if done {
+                        // The next request can arrive as soon as Pi reads message_stop.
+                        commit(pending.take(), std::mem::take(&mut state.sent)).await;
+                    }
+                    for frame in frames { yield Ok(frame); }
+                }
                 Err(error) => {
+                    thread::abort(pending).await;
                     yield Ok(stream_error(error));
                     return;
                 }
             }
             if done { return; }
         }
+        thread::abort(pending).await;
         yield Ok(stream_error(StreamError::ended()));
     }
 }
