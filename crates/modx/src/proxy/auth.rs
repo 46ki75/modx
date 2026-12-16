@@ -25,7 +25,7 @@ use crate::{ISSUER, PLAN_SCOPE, RESOURCE};
 
 const ACCESS_TOKEN: &str = "MODX_ACCESS_TOKEN";
 pub(super) const PROXY_TOKEN: &str = "MODX_PROXY_TOKEN";
-const REDIS_URL: &str = "REDIS_URL";
+pub(super) const REDIS_URL: &str = "REDIS_URL";
 const KV_URL: &str = "KV_URL";
 const SETTINGS: [&str; 4] = [ACCESS_TOKEN, PROXY_TOKEN, REDIS_URL, KV_URL];
 const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
@@ -116,7 +116,7 @@ pub async fn seed_redis() -> Result<()> {
         !stdin.is_terminal(),
         "Pipe the credential JSON from modx login: modx login | modx redis"
     );
-    let mut settings = load_process_settings()?;
+    let mut settings = load_process_settings(&[])?;
     let url = settings
         .remove(REDIS_URL)
         .context("Set REDIS_URL or KV_URL")?;
@@ -158,9 +158,9 @@ fn read_import(input: impl Read) -> Result<ImportedCredentials> {
     Ok(credentials)
 }
 
-pub(super) fn load_process_settings() -> Result<BTreeMap<String, String>> {
+pub(super) fn load_process_settings(extra: &[&str]) -> Result<BTreeMap<String, String>> {
     let mut settings = BTreeMap::new();
-    for key in SETTINGS {
+    for &key in SETTINGS.iter().chain(extra) {
         match env::var(key) {
             Ok(value) => {
                 settings.insert(key.to_owned(), value);
