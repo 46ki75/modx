@@ -1,7 +1,11 @@
 use std::{convert::Infallible, sync::Arc};
 
 use anyhow::{Context, Result};
-use axum::{body::Body, http::HeaderMap};
+use axum::{
+    body::Body,
+    http::{HeaderMap, header},
+};
+use eventsource_stream::Eventsource;
 use futures_util::stream;
 use tokio::sync::Notify;
 

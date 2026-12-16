@@ -5,16 +5,21 @@ use std::{collections::BTreeMap, convert::Infallible, pin::pin, sync::Arc};
 use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::post,
 };
-use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Invocation, Proxy, api_error, passthrough, response_headers, upstream_response};
+use super::{
+    Invocation, Proxy, api_error,
+    output::{
+        Completion, Content, FunctionCall, Identity, Item, StreamError, UpstreamEvent, Usage,
+        completed, events, take_event_stream,
+    },
+    passthrough, response_headers, upstream_response,
+};
 
 mod request;
 #[cfg(test)]
@@ -57,14 +62,7 @@ async fn completions(
         Err(error) => return error,
     };
     let mut headers = response_headers(upstream.headers());
-    let is_sse = headers.remove(header::CONTENT_TYPE).is_some_and(|value| {
-        value
-            .to_str()
-            .ok()
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
-    });
-    if !is_sse {
+    if !take_event_stream(&mut headers) {
         return (
             StatusCode::BAD_GATEWAY,
             headers,
@@ -80,33 +78,6 @@ async fn completions(
             Err(error) => (StatusCode::BAD_GATEWAY, headers, Json(error.payload())).into_response(),
         }
     }
-}
-
-fn events(upstream: reqwest::Response) -> impl Stream<Item = Result<UpstreamEvent, StreamError>> {
-    upstream.bytes_stream().eventsource().map(|event| {
-        let event = event.map_err(|_| StreamError::protocol("Could not read the Responses event stream"))?;
-        let event = serde_json::from_str(&event.data)
-            .map_err(|_| StreamError::protocol("Invalid event in the Responses stream"))?;
-        match event {
-            UpstreamEvent::Failed { response } => Err(StreamError::from_provider(response.error)),
-            UpstreamEvent::Error { code, message, param } => Err(StreamError(json!({"type":"server_error", "code":code, "message":message, "param":param}))),
-            UpstreamEvent::Incomplete { response } => Err(StreamError(json!({
-                "type": "server_error", "message": "OpenAI returned an incomplete response",
-                "code": response.incomplete_details.map_or_else(|| "response_incomplete".to_owned(), |details| details.reason),
-            }))),
-            event => Ok(event),
-        }
-    })
-}
-
-async fn completed(upstream: reqwest::Response) -> Result<Completion, StreamError> {
-    let mut events = pin!(events(upstream));
-    while let Some(event) = events.next().await {
-        if let UpstreamEvent::Completed { response } = event? {
-            return Ok(response);
-        }
-    }
-    Err(StreamError::ended())
 }
 
 fn chunks(
@@ -138,80 +109,6 @@ fn chunks(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum UpstreamEvent {
-    #[serde(rename = "response.created")]
-    Created { response: Identity },
-    #[serde(rename = "response.output_text.delta")]
-    TextDelta { delta: String },
-    #[serde(rename = "response.refusal.delta")]
-    RefusalDelta { delta: String },
-    #[serde(rename = "response.output_item.added")]
-    ItemAdded { output_index: usize, item: Item },
-    #[serde(rename = "response.function_call_arguments.delta")]
-    ArgumentsDelta { output_index: usize, delta: String },
-    #[serde(rename = "response.completed")]
-    Completed { response: Completion },
-    #[serde(rename = "response.failed")]
-    Failed { response: FailedResponse },
-    #[serde(rename = "response.incomplete")]
-    Incomplete { response: IncompleteResponse },
-    #[serde(rename = "error")]
-    Error {
-        code: Option<String>,
-        message: String,
-        param: Option<String>,
-    },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct FailedResponse {
-    error: Option<Value>,
-}
-
-#[derive(Deserialize)]
-struct IncompleteResponse {
-    incomplete_details: Option<IncompleteDetails>,
-}
-
-#[derive(Deserialize)]
-struct IncompleteDetails {
-    reason: String,
-}
-
-struct StreamError(Value);
-
-impl StreamError {
-    fn protocol(message: &str) -> Self {
-        Self(json!({"type":"server_error", "message":message}))
-    }
-
-    fn from_provider(error: Option<Value>) -> Self {
-        match error {
-            Some(error) if error.is_object() => Self(error),
-            _ => Self::protocol("OpenAI reported that the response failed"),
-        }
-    }
-
-    fn ended() -> Self {
-        Self::protocol("Responses stream ended before response.completed")
-    }
-
-    fn payload(self) -> Value {
-        json!({"error":self.0})
-    }
-}
-
-#[derive(Deserialize)]
-struct Identity {
-    id: String,
-    model: String,
-    created_at: u64,
-}
-
 impl Identity {
     fn envelope(&self, object: &str, choices: Value) -> Value {
         json!({
@@ -230,14 +127,6 @@ impl Identity {
         }
         chunk
     }
-}
-
-#[derive(Deserialize)]
-struct Completion {
-    #[serde(flatten)]
-    identity: Identity,
-    output: Vec<Item>,
-    usage: Option<Usage>,
 }
 
 impl Completion {
@@ -292,51 +181,10 @@ fn nonempty(text: String) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Item {
-    Message {
-        content: Vec<Content>,
-    },
-    FunctionCall(FunctionCall),
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Content {
-    OutputText {
-        text: String,
-    },
-    Refusal {
-        refusal: String,
-    },
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct FunctionCall {
-    call_id: String,
-    name: String,
-    #[serde(default)]
-    arguments: String,
-}
-
 impl FunctionCall {
     fn chat(&self) -> Value {
         json!({"id":self.call_id,"type":"function","function":{"name":self.name,"arguments":self.arguments}})
     }
-}
-
-#[derive(Deserialize)]
-struct Usage {
-    input_tokens: u64,
-    output_tokens: u64,
-    total_tokens: u64,
-    input_tokens_details: Option<serde_json::Map<String, Value>>,
-    output_tokens_details: Option<serde_json::Map<String, Value>>,
 }
 
 impl Usage {
@@ -412,15 +260,7 @@ impl StreamState {
                                 "Completed function call did not start in the stream",
                             )
                         })?;
-                        let remaining = call
-                            .arguments
-                            .strip_prefix(&seen.call.arguments)
-                            .filter(|_| {
-                                call.call_id == seen.call.call_id && call.name == seen.call.name
-                            })
-                            .ok_or_else(|| {
-                                StreamError::protocol("Function call changed during the stream")
-                            })?;
+                        let remaining = call.remaining_after(&seen.call)?;
                         if !remaining.is_empty() {
                             batch.frames.push(identity.chunk(
                                 argument_delta(seen.index, remaining),

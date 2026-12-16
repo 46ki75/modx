@@ -8,7 +8,7 @@ use crate::bind_tcp;
 
 const FIRST: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n";
 const LAST: &str = "data: {\"type\":\"response.completed\"}\n\n";
-const PROXY_SECRET: &str = "test-proxy-secret-0123456789abcdef";
+pub(super) const PROXY_SECRET: &str = "test-proxy-secret-0123456789abcdef";
 
 pub(super) struct MockProxy {
     pub(super) client: reqwest::Client,
@@ -50,7 +50,7 @@ impl MockProxy {
         })
     }
 
-    fn endpoint(&self, path: &str) -> String {
+    pub(super) fn endpoint(&self, path: &str) -> String {
         format!("http://{}{path}", self.address)
     }
 
@@ -114,6 +114,11 @@ async fn logs_only_invocation_metadata_once_per_upstream_attempt() -> Result<()>
                 "reasoning_effort":"low"
             }),
         ),
+        (
+            messages::PATH,
+            json!({"model":"pi", "max_tokens":8192, "messages":[{"role":"user","content":"private"}],
+                "thinking":{"type":"adaptive"}, "output_config":{"effort":"high"}}),
+        ),
         (PATH, json!({"model":"three"})),
         (
             PATH,
@@ -136,6 +141,7 @@ async fn logs_only_invocation_metadata_once_per_upstream_attempt() -> Result<()>
     for mut expected in [
         json!({"endpoint":PATH, "model":"one", "reasoning_effort":"high"}),
         json!({"endpoint":chat::PATH, "model":"two", "reasoning_effort":"low"}),
+        json!({"endpoint":messages::PATH, "model":"pi", "reasoning_effort":"high"}),
         json!({"endpoint":PATH, "model":"three"}),
         json!({"endpoint":PATH}),
     ] {
@@ -236,7 +242,7 @@ async fn proxies_sse_and_errors_over_tcp_with_a_separate_bearer() -> Result<()> 
 }
 
 #[tokio::test]
-async fn loopback_escape_hatch_accepts_both_routes_without_a_key() -> Result<()> {
+async fn loopback_escape_hatch_accepts_all_routes_without_a_key() -> Result<()> {
     let upstream = Router::new().route(
         PATH,
         post(|headers: HeaderMap| async move {
@@ -247,6 +253,10 @@ async fn loopback_escape_hatch_accepts_both_routes_without_a_key() -> Result<()>
     let proxy = MockProxy::start_with_auth(upstream, ClientAuth::LoopbackWithoutKey).await?;
     for (path, body) in [
         (PATH, json!({"model":"test-model","input":[]})),
+        (
+            messages::PATH,
+            json!({"model":"test-model","max_tokens":256,"messages":[{"role":"user","content":"Hi"}]}),
+        ),
         (
             chat::PATH,
             json!({"model":"test-model","messages":[{"role":"user","content":"Hi"}]}),
@@ -267,9 +277,9 @@ async fn loopback_escape_hatch_accepts_both_routes_without_a_key() -> Result<()>
 }
 
 #[tokio::test]
-async fn both_loopback_routes_reject_missing_and_incorrect_keys() -> Result<()> {
+async fn all_routes_reject_missing_and_incorrect_keys() -> Result<()> {
     let proxy = MockProxy::start(Router::new()).await?;
-    for path in [PATH, chat::PATH] {
+    for path in [PATH, chat::PATH, messages::PATH] {
         for token in [None, Some("wrong-key")] {
             let mut request = proxy.client.post(proxy.endpoint(path)).json(&json!({}));
             if let Some(token) = token {

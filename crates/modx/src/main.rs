@@ -25,14 +25,14 @@ enum Command {
     /// Existing refresh tokens are not overwritten. Restart servers to use a new selection.
     #[cfg(unix)]
     Redis,
-    /// Serve /v1/responses and /v1/chat/completions over HTTP.
+    /// Serve /v1/responses, /v1/chat/completions, and /v1/messages over HTTP.
     ///
     /// Invocation logs include the source IP, endpoint, model, and reasoning effort.
     /// Set RUST_LOG=modx=warn to suppress them.
     ///
     /// Set MODX_PROXY_TOKEN to a separate API key in the process environment.
-    /// Clients send it as an Authorization bearer token unless
-    /// --dangerously-disable-client-auth is used.
+    /// Clients send it as an Authorization bearer token or, for /v1/messages,
+    /// in x-api-key, unless --dangerously-disable-client-auth is used.
     ///
     /// For automatic refresh, set REDIS_URL and import a session with
     /// modx login | modx redis. The rotating refresh token is saved in Redis;
