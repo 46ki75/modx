@@ -1,4 +1,4 @@
-//! Stateless Anthropic Messages adapter for Pi, backed by OpenAI Responses.
+//! Anthropic Messages adapter for Pi, backed by OpenAI Responses.
 
 use std::sync::Arc;
 
@@ -10,18 +10,18 @@ use axum::{
     response::{IntoResponse, Response, Sse},
     routing::post,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
-    Invocation, Proxy, REQUEST_ID,
-    output::{completed, take_event_stream},
-    passthrough, response_headers, upstream_response,
+    Invocation, Proxy, REQUEST_ID, output::take_event_stream, passthrough, response_headers,
+    upstream_response,
 };
 
 mod request;
 mod response;
 #[cfg(test)]
 mod tests;
+mod thread;
 
 pub(super) const PATH: &str = "/v1/messages";
 
@@ -35,10 +35,11 @@ pub(super) fn router() -> Router<Arc<Proxy>> {
 async fn messages(
     State(proxy): State<Arc<Proxy>>,
     invocation: Invocation,
-    body: Result<Json<request::MessageRequest>, JsonRejection>,
+    headers: HeaderMap,
+    body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> Response {
-    let request = match body {
-        Ok(Json(request)) => request,
+    let mut body = match body {
+        Ok(Json(body)) => body,
         Err(rejection) => {
             let status = match rejection.status() {
                 StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
@@ -47,37 +48,69 @@ async fn messages(
             return error(status, &rejection.body_text());
         }
     };
-    let stream = request.stream;
-    // Pi treats a different response model (including a dated alias) as a fallback.
-    let model = request.model.clone();
-    let request = match request.translate() {
+    let mut pending = match thread::prepare(proxy.history.as_ref(), &headers, &mut body).await {
+        Ok(pending) => pending,
+        Err(response) => return response,
+    };
+    let prefix = pending
+        .as_mut()
+        .map(thread::Pending::take_prefix)
+        .unwrap_or_default();
+    let (stream, model, request) = match translate(body, prefix) {
         Ok(request) => request,
-        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(e) => {
+            thread::abort(pending).await;
+            return error(StatusCode::BAD_REQUEST, &e.to_string());
+        }
     };
     let upstream = match upstream_response(&proxy, PATH, &request, invocation).await {
         Ok(response) if response.status().is_success() => response,
-        Ok(response) => return http_error(passthrough(response)).await,
-        Err(response) => return http_error(response).await,
+        Ok(response) => {
+            thread::abort(pending).await;
+            return http_error(passthrough(response)).await;
+        }
+        Err(response) => {
+            thread::abort(pending).await;
+            return http_error(response).await;
+        }
     };
     let mut headers = message_headers(upstream.headers());
     if !take_event_stream(&mut headers) {
+        thread::abort(pending).await;
         return (
             headers,
             error(StatusCode::BAD_GATEWAY, "Expected a Responses event stream"),
         )
             .into_response();
     }
+    if let Some(thread) = &mut pending {
+        thread.retain_input(request);
+    }
     if stream {
-        (headers, Sse::new(response::stream(upstream, model))).into_response()
+        (
+            headers,
+            Sse::new(response::stream(upstream, model, pending)),
+        )
+            .into_response()
     } else {
-        match completed(upstream)
-            .await
-            .and_then(|completion| response::buffered(completion, &model))
-        {
+        match response::buffered(upstream, &model, pending).await {
             Ok(message) => (headers, Json(message)).into_response(),
             Err(e) => (StatusCode::BAD_GATEWAY, headers, Json(error_payload(&e.0))).into_response(),
         }
     }
+}
+
+fn translate(
+    body: Map<String, Value>,
+    prefix: Vec<Value>,
+) -> anyhow::Result<(bool, String, Map<String, Value>)> {
+    let request: request::MessageRequest = serde_json::from_value(Value::Object(body))?;
+    // Pi treats a different response model (including a dated alias) as a fallback.
+    Ok((
+        request.stream,
+        request.model.clone(),
+        request.translate(prefix)?,
+    ))
 }
 
 fn payload(kind: &str, message: &str) -> Value {
@@ -103,6 +136,10 @@ fn error_payload(error: &Value) -> Value {
 }
 
 pub(super) fn error(status: StatusCode, message: &str) -> Response {
+    error_with_code(status, message, None)
+}
+
+fn error_with_code(status: StatusCode, message: &str, code: Option<&str>) -> Response {
     let kind = match status.as_u16() {
         401 => "authentication_error",
         403 => "permission_error",
@@ -113,12 +150,11 @@ pub(super) fn error(status: StatusCode, message: &str) -> Response {
         529 => "overloaded_error",
         _ => "api_error",
     };
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(payload(kind, message)),
-    )
-        .into_response()
+    let mut body = payload(kind, message);
+    if let Some(code) = code {
+        body["error"]["details"] = json!({"error_code":code});
+    }
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 fn message_headers(upstream: &HeaderMap) -> HeaderMap {

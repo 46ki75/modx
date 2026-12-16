@@ -1,11 +1,10 @@
 //! Redis-backed claims and credential updates for one OAuth registration.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result, bail, ensure};
-use redis::{AsyncConnectionConfig, Cmd, FromRedisValue};
+use redis::{Cmd, FromRedisValue};
 use uuid::Uuid;
 
+use super::super::redis_store::{self, query};
 use crate::REGISTRATION_CLIENT;
 
 const ACTIVE_CLIENT: &str = "modx:oauth:active-client";
@@ -235,22 +234,5 @@ impl Store {
 }
 
 fn redis_client(redis_url: &str) -> Result<redis::Client> {
-    ensure!(
-        redis_url.starts_with("redis://") || redis_url.starts_with("rediss://"),
-        "REDIS_URL must be a redis:// or rediss:// URL"
-    );
-    redis::Client::open(redis_url).context("Invalid REDIS_URL")
-}
-
-async fn query<T: FromRedisValue>(client: &redis::Client, cmd: &Cmd) -> Result<T> {
-    let config = AsyncConnectionConfig::new()
-        .set_connection_timeout(Some(Duration::from_secs(3)))
-        .set_response_timeout(Some(Duration::from_secs(3)));
-    let mut connection = client
-        .get_multiplexed_async_connection_with_config(&config)
-        .await
-        .context("Cannot connect to Redis for OAuth session storage")?;
-    cmd.query_async(&mut connection)
-        .await
-        .context("Redis OAuth session operation failed")
+    redis_store::client(redis_url, super::REDIS_URL)
 }

@@ -1,4 +1,4 @@
-//! Translate Pi's stateless Anthropic Messages requests to Responses input items.
+//! Translate Pi's Anthropic Messages requests to Responses input items.
 
 use std::num::NonZeroU64;
 
@@ -30,10 +30,13 @@ pub(super) struct MessageRequest {
 }
 
 impl MessageRequest {
-    pub fn translate(self) -> Result<Map<String, Value>> {
+    pub fn translate(self, mut items: Vec<Value>) -> Result<Map<String, Value>> {
         ensure!(!self.model.trim().is_empty(), "model must not be empty");
         ensure!(!self.messages.is_empty(), "messages must not be empty");
-        let mut items = Vec::new();
+        ensure!(
+            items.is_empty() || matches!(self.messages[0].role, Role::User),
+            "A continuation must start with a user message"
+        );
         if let Some(system) = self.system {
             let mut parts = Vec::new();
             for block in system.blocks() {

@@ -36,8 +36,8 @@ run = [
 ]
 
 [tasks."test:redis"]
-description = "Test refresh rotation against MODX_TEST_REDIS_URL (use a test Redis database)"
-run = "cargo nextest run --locked --workspace --run-ignored only -E 'test(proxy::auth::tests)'"
+description = "Test refresh rotation and message history against MODX_TEST_REDIS_URL (use a test Redis database)"
+run = "cargo nextest run --locked --workspace --run-ignored only -E 'test(proxy::auth::tests) | test(proxy::history::tests) | test(proxy::messages::tests)'"
 
 [tasks.check]
 depends = ["fmt-check", "lint", "lint:actions", "test"]

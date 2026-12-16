@@ -31,9 +31,11 @@ const REQUEST_ID: &str = "x-request-id";
 
 mod auth;
 mod chat;
+mod history;
 mod input;
 mod messages;
 mod output;
+mod redis_store;
 #[cfg(test)]
 mod tests;
 
@@ -41,10 +43,11 @@ struct Proxy {
     http: reqwest::Client,
     upstream: Url,
     authorization: Authorization,
+    history: Option<history::Store>,
 }
 
 impl Proxy {
-    fn new(authorization: Authorization) -> Result<Self> {
+    fn new(authorization: Authorization, history: Option<history::Store>) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -54,6 +57,7 @@ impl Proxy {
                 .context("Cannot initialize the Responses HTTP client")?,
             upstream: Url::parse(&format!("{}/responses", super::RESOURCE))?,
             authorization,
+            history,
         })
     }
 }
@@ -95,7 +99,8 @@ impl InferenceProxy {
         } else {
             ClientAuth::ApiKey(ProxyKey::new(token)?)
         };
-        let proxy = Proxy::new(Authorization::from_settings(settings).await?)?;
+        let history = history::Store::from_env(&client_auth)?;
+        let proxy = Proxy::new(Authorization::from_settings(settings).await?, history)?;
         let authorization = proxy.authorization.clone();
         Ok(Self {
             router: router(proxy, client_auth),

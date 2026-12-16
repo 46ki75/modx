@@ -6,7 +6,8 @@
       "api": "anthropic-messages",
       "apiKey": "${MODX_PROXY_TOKEN}",
       "compat": {
-        "forceAdaptiveThinking": true
+        "forceAdaptiveThinking": true,
+        "supportsMessageThreads": true
       },
       "models": [
         {
