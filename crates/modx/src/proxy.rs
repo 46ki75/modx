@@ -31,6 +31,9 @@ const REQUEST_ID: &str = "x-request-id";
 
 mod auth;
 mod chat;
+mod input;
+mod messages;
+mod output;
 #[cfg(test)]
 mod tests;
 
@@ -138,6 +141,7 @@ pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()>
     let bound = listener.local_addr()?;
     eprintln!("Serving POST http://{bound}{PATH}");
     eprintln!("Serving POST http://{bound}{}", chat::PATH);
+    eprintln!("Serving POST http://{bound}{}", messages::PATH);
     let service = proxy
         .router()
         .into_make_service_with_connect_info::<SocketAddr>();
@@ -173,7 +177,10 @@ impl ProxyKey {
         Ok(Self(token))
     }
 
-    fn authorizes(&self, headers: &HeaderMap) -> bool {
+    fn authorizes(&self, headers: &HeaderMap, messages: bool) -> bool {
+        if messages && let Some(key) = headers.get("x-api-key") {
+            return bool::from(key.as_bytes().ct_eq(self.0.as_bytes()));
+        }
         headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -206,23 +213,36 @@ async fn authorize_client(
     request: Request,
     next: Next,
 ) -> Response {
+    let messages = request.uri().path() == messages::PATH;
     match auth {
-        ClientAuth::ApiKey(key) if !key.authorizes(request.headers()) => missing_proxy_key(),
-        ClientAuth::LoopbackWithoutKey if !has_loopback_host(request.headers()) => api_error(
-            StatusCode::FORBIDDEN,
-            "permission_error",
-            "Expected a loopback Host header",
-        ),
+        ClientAuth::ApiKey(key) if !key.authorizes(request.headers(), messages) => {
+            missing_proxy_key(messages)
+        }
+        ClientAuth::LoopbackWithoutKey if !has_loopback_host(request.headers()) => {
+            let message = "Expected a loopback Host header";
+            if messages {
+                messages::error(StatusCode::FORBIDDEN, message)
+            } else {
+                api_error(StatusCode::FORBIDDEN, "permission_error", message)
+            }
+        }
         _ => next.run(request).await,
     }
 }
 
-fn missing_proxy_key() -> Response {
-    let mut response = api_error(
-        StatusCode::UNAUTHORIZED,
-        "authentication_error",
-        "Provide the configured proxy API key as a bearer token",
-    );
+fn missing_proxy_key(messages: bool) -> Response {
+    let mut response = if messages {
+        messages::error(
+            StatusCode::UNAUTHORIZED,
+            "Provide the configured proxy API key in x-api-key or as a bearer token",
+        )
+    } else {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Provide the configured proxy API key as a bearer token",
+        )
+    };
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         HeaderValue::from_static("Bearer realm=\"modx\""),
@@ -234,6 +254,7 @@ fn router(proxy: Proxy, auth: ClientAuth) -> Router {
     Router::new()
         .route(PATH, post(responses))
         .merge(chat::router())
+        .merge(messages::router())
         .route_layer(middleware::from_fn_with_state(auth, authorize_client))
         .with_state(Arc::new(proxy))
 }

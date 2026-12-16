@@ -4,6 +4,7 @@
   "regions": ["hnd1"],
   "rewrites": [
     { "source": "/v1/responses", "destination": "/api/bridge" },
-    { "source": "/v1/chat/completions", "destination": "/api/bridge" }
+    { "source": "/v1/chat/completions", "destination": "/api/bridge" },
+    { "source": "/v1/messages", "destination": "/api/bridge" }
   ]
 }

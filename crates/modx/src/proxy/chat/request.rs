@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-const TOOL_NAMESPACE: &str = "modx";
+use super::super::input::{self, Choice, Function};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,44 +45,20 @@ impl ChatRequest {
             message.append(&mut input);
         }
 
-        let mut request = Map::from_iter([
-            ("model".to_owned(), json!(self.model)),
-            ("input".to_owned(), json!(input)),
-            ("stream".to_owned(), json!(true)),
-            ("store".to_owned(), json!(false)),
-        ]);
-        let mut tools = self.tools.unwrap_or_default();
-        let mut parallel = self.parallel_tool_calls;
-        if let Some(choice) = self.tool_choice {
-            let mode = match choice {
-                ToolChoice::Mode(mode) => mode.as_str(),
-                ToolChoice::Named(NamedChoice::Function { function }) => {
-                    // Responses' named choice targets top-level tools. Restricting the namespace
-                    // to one function and requiring a nonparallel call preserves forced choice.
-                    tools.retain(|tool| tool.name() == function.name);
-                    ensure!(
-                        tools.len() == 1,
-                        "tool_choice must name one declared function"
-                    );
-                    parallel = Some(false);
-                    "required"
-                }
-            };
-            ensure!(
-                mode != "required" || !tools.is_empty(),
-                "tool_choice: required needs at least one tool"
-            );
-            request.insert("tool_choice".into(), json!(mode));
-        }
-        if !tools.is_empty() {
-            request.insert("tools".into(), json!([{
-                "type": "namespace", "name": TOOL_NAMESPACE, "description": "Client-provided functions",
-                "tools": tools.into_iter().map(Tool::translate).collect::<Vec<_>>()
-            }]));
-        }
-        if let Some(parallel) = parallel {
-            request.insert("parallel_tool_calls".into(), json!(parallel));
-        }
+        let mut request = input::request(self.model, input);
+        let tools = self
+            .tools
+            .unwrap_or_default()
+            .into_iter()
+            .map(|Tool::Function { function }| function)
+            .collect();
+        let choice = self.tool_choice.map(|choice| match choice {
+            ToolChoice::Mode(Mode::Auto) => Choice::Auto,
+            ToolChoice::Mode(Mode::None) => Choice::None,
+            ToolChoice::Mode(Mode::Required) => Choice::Required,
+            ToolChoice::Named(NamedChoice::Function { function }) => Choice::Named(function.name),
+        });
+        input::add_tools(&mut request, tools, choice, self.parallel_tool_calls)?;
         if let Some(effort) = self.reasoning_effort {
             request.insert("reasoning".into(), json!({"effort": effort}));
         }
@@ -141,7 +117,7 @@ impl Message {
                     input.push(message("assistant", refusal));
                 }
                 for Call::Function { id, function } in tool_calls.unwrap_or_default() {
-                    input.push(json!({"type":"function_call", "call_id":id, "name":function.name, "arguments":function.arguments, "namespace":TOOL_NAMESPACE}));
+                    input.push(input::function_call(id, function.name, function.arguments));
                 }
             }
             Self::Tool { tool_call_id, content } => input.push(json!({"type":"function_call_output", "call_id":tool_call_id, "output":content.into_string()})),
@@ -197,36 +173,6 @@ enum Tool {
     Function { function: Function },
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Function {
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parameters: Option<Map<String, Value>>,
-    // Chat Completions functions are non-strict by default.
-    #[serde(default)]
-    strict: Option<bool>,
-}
-
-impl Tool {
-    fn name(&self) -> &str {
-        let Self::Function { function } = self;
-        &function.name
-    }
-
-    fn translate(self) -> Value {
-        let Self::Function { function } = self;
-        let mut tool = json!(function);
-        tool["type"] = json!("function");
-        if tool["strict"].is_null() {
-            tool["strict"] = json!(false);
-        }
-        tool
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ToolChoice {
@@ -240,16 +186,6 @@ enum Mode {
     None,
     Auto,
     Required,
-}
-
-impl Mode {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Auto => "auto",
-            Self::Required => "required",
-        }
-    }
 }
 
 #[derive(Deserialize)]
