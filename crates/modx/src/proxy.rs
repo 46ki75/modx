@@ -92,14 +92,14 @@ impl InferenceProxy {
     }
 
     async fn configured(disable_client_auth: bool) -> Result<Self> {
-        let mut settings = auth::load_process_settings()?;
+        let mut settings = auth::load_process_settings(&history::SETTINGS)?;
         let token = settings.remove(PROXY_TOKEN);
         let client_auth = if disable_client_auth {
             ClientAuth::LoopbackWithoutKey
         } else {
             ClientAuth::ApiKey(ProxyKey::new(token)?)
         };
-        let history = history::Store::from_env(&client_auth)?;
+        let history = history::Store::from_settings(&settings, &client_auth)?;
         let proxy = Proxy::new(Authorization::from_settings(settings).await?, history)?;
         let authorization = proxy.authorization.clone();
         Ok(Self {

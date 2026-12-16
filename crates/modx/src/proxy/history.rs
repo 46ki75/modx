@@ -1,6 +1,6 @@
 //! Single-use cursors over short-lived, compressed conversation snapshots.
 
-use std::env;
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{
     ClientAuth,
+    auth::REDIS_URL,
     redis_store::{self, query},
 };
 
@@ -16,6 +17,12 @@ use super::{
 mod tests;
 
 const URL: &str = "MODX_HISTORY_REDIS_URL";
+const SHARED: &str = "MODX_HISTORY_USE_SHARED_REDIS";
+const BUDGET: &str = "MODX_HISTORY_MAX_BYTES";
+pub(super) const SETTINGS: [&str; 3] = [URL, SHARED, BUDGET];
+const DEFAULT_BUDGET: u64 = 200 * 1024 * 1024;
+// Account for the hash, cursor, claim and index even for tiny snapshots.
+const ENTRY_OVERHEAD: u64 = 2048;
 const TTL_SECONDS: u64 = 3600;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -36,18 +43,7 @@ redis.call('HSET', KEYS[1], 'owner', ARGV[2])
 return {'ok', data}
 ";
 
-const COMMIT: &str = r"
-if ARGV[1] == 'create' then
-    if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-elseif redis.call('HGET', KEYS[1], 'owner') ~= ARGV[2] then
-    return 0
-end
-if ARGV[3] == '' then return redis.call('DEL', KEYS[1]) end
-local parent = redis.call('HGET', KEYS[1], 'head') or ''
-redis.call('HSET', KEYS[1], 'parent', parent, 'head', ARGV[2], 'data', ARGV[3])
-redis.call('HDEL', KEYS[1], 'owner')
-return redis.call('EXPIRE', KEYS[1], ARGV[4])
-";
+const COMMIT: &str = include_str!("history/commit.lua");
 
 const RELEASE: &str = r"
 if redis.call('HGET', KEYS[1], 'owner') == ARGV[1] then
@@ -56,9 +52,16 @@ end
 return 1
 ";
 
+#[derive(Clone)]
+struct Budget {
+    limit: u64,
+    index: String,
+}
+
 pub(super) struct Store {
     client: redis::Client,
     scope: Sha256,
+    budget: Option<Budget>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,27 +76,65 @@ pub(super) struct Turn {
     key: String,
     id: String,
     claimed: bool,
+    budget: Option<Budget>,
 }
 
 impl Store {
-    pub fn from_env(auth: &ClientAuth) -> Result<Option<Self>> {
-        match env::var(URL) {
-            Ok(url) if !url.is_empty() => Self::new(&url, auth).map(Some),
-            Ok(_) | Err(env::VarError::NotPresent) => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("Cannot read {URL}")),
-        }
-    }
-
-    pub fn new(url: &str, auth: &ClientAuth) -> Result<Self> {
+    pub fn from_settings(
+        settings: &BTreeMap<String, String>,
+        auth: &ClientAuth,
+    ) -> Result<Option<Self>> {
+        let setting = |key: &str| {
+            settings
+                .get(key)
+                .map(String::as_str)
+                .filter(|v| !v.is_empty())
+        };
+        let shared = setting(SHARED)
+            .unwrap_or("false")
+            .parse::<bool>()
+            .with_context(|| format!("{SHARED} must be true or false"))?;
+        let (name, url, default_budget) = if let Some(url) = setting(URL) {
+            (URL, url, None)
+        } else if shared {
+            // load_process_settings already resolved REDIS_URL and its KV_URL fallback.
+            let url = setting(REDIS_URL).context("Shared history requires REDIS_URL or KV_URL")?;
+            (REDIS_URL, url, Some(DEFAULT_BUDGET))
+        } else {
+            return Ok(None);
+        };
+        let limit = if let Some(value) = setting(BUDGET) {
+            let bytes = value
+                .parse::<u64>()
+                .with_context(|| format!("Invalid {BUDGET}"))?;
+            // Redis Lua uses doubles for integer arithmetic.
+            ensure!(
+                bytes > 0 && bytes < (1 << 53),
+                "{BUDGET} must be a positive byte count below 2^53"
+            );
+            Some(bytes)
+        } else {
+            default_budget
+        };
         let mut scope = Sha256::new();
         match auth {
             ClientAuth::ApiKey(key) => scope.update(key.0.as_bytes()),
             ClientAuth::LoopbackWithoutKey => scope.update(Uuid::new_v4().as_bytes()),
         }
-        Ok(Self {
-            client: redis_store::client(url, URL)?,
+        Ok(Some(Self {
+            client: redis_store::client(url, name)?,
             scope,
-        })
+            budget: limit.map(|limit| Budget {
+                limit,
+                index: "modx:history:{budget-v1}".into(),
+            }),
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn new(url: &str, auth: &ClientAuth) -> Result<Self> {
+        Self::from_settings(&BTreeMap::from([(URL.into(), url.into())]), auth)?
+            .context("Missing test history URL")
     }
 
     fn turn(&self, thread: Uuid) -> Turn {
@@ -104,7 +145,11 @@ impl Store {
             .finalize();
         Turn {
             client: self.client.clone(),
-            key: format!("modx:history:v1:{digest:x}"),
+            key: match &self.budget {
+                Some(budget) => format!("{}:thread:{digest:x}", budget.index),
+                None => format!("modx:history:v1:{digest:x}"),
+            },
+            budget: self.budget.clone(),
             id: format!("{}_{}", thread.simple(), Uuid::new_v4().simple()),
             claimed: false,
         }
@@ -161,8 +206,14 @@ impl Turn {
     pub async fn commit<T: Serialize + Send + 'static>(mut self, history: T) {
         // A successful inference must not be retried just because caching failed.
         // A missing next cursor will make the client replay its own transcript.
+        // Don't upload a snapshot that cannot fit even in an empty cache.
+        let fits = |bytes: usize| {
+            self.budget
+                .as_ref()
+                .is_none_or(|budget| bytes as u64 + ENTRY_OVERHEAD <= budget.limit)
+        };
         let data = match tokio::task::spawn_blocking(move || encode(&history)).await {
-            Ok(Ok(data)) => data,
+            Ok(Ok(data)) if fits(data.len()) => data,
             _ => {
                 tracing::warn!("History snapshot too large or could not be encoded");
                 if !self.claimed {
@@ -174,18 +225,26 @@ impl Turn {
         };
         let operation = if self.claimed { "continue" } else { "create" };
         self.claimed = false;
-        let stored: Result<bool> = query(
-            &self.client,
-            redis::cmd("EVAL")
-                .arg(COMMIT)
-                .arg(1)
+        let mut commit = redis::cmd("EVAL");
+        commit.arg(COMMIT);
+        if let Some(budget) = &self.budget {
+            commit
+                .arg(3)
                 .arg(&self.key)
-                .arg(operation)
-                .arg(&self.id)
-                .arg(data)
-                .arg(TTL_SECONDS),
-        )
-        .await;
+                .arg(&budget.index)
+                .arg(format!("{}:recent", budget.index));
+        } else {
+            commit.arg(1).arg(&self.key);
+        }
+        commit
+            .arg(operation)
+            .arg(&self.id)
+            .arg(data)
+            .arg(TTL_SECONDS);
+        if let Some(budget) = &self.budget {
+            commit.arg(budget.limit).arg(ENTRY_OVERHEAD);
+        }
+        let stored: Result<bool> = query(&self.client, &commit).await;
         if !matches!(stored, Ok(true)) {
             tracing::warn!("History snapshot not saved; next turn will require full replay");
         }
