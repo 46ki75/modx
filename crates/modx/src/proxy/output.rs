@@ -9,7 +9,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 pub(super) fn take_event_stream(headers: &mut HeaderMap) -> bool {
-    headers.remove(header::CONTENT_TYPE).is_some_and(|value| {
+    // ChatGPT plan responses can stream SSE without a Content-Type. In that case
+    // let the event decoder validate the body; still reject an explicit mismatch.
+    headers.remove(header::CONTENT_TYPE).is_none_or(|value| {
         value
             .to_str()
             .ok()
