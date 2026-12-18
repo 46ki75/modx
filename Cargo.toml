@@ -30,7 +30,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 url = "2"
 uuid = "1"
 vercel_runtime = "2.4"
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 
 [workspace.lints.rust]
 missing_docs = "deny"
