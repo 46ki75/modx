@@ -10,6 +10,7 @@ license = "AGPL-3.0-only"
 anyhow = "1"
 async-stream = "0.3"
 axum = { version = "0.8", default-features = false }
+base16ct = "1"
 clap = "4"
 eventsource-stream = "0.2"
 futures-util = { version = "0.3", default-features = false }

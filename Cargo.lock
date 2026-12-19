@@ -1521,6 +1521,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "axum",
+ "base16ct",
  "clap",
  "eventsource-stream",
  "futures-util",

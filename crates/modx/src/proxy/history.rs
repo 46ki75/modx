@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
+use base16ct::HexDisplay;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -143,6 +144,7 @@ impl Store {
             .clone()
             .chain_update(thread.as_bytes())
             .finalize();
+        let digest = HexDisplay(&digest);
         Turn {
             client: self.client.clone(),
             key: match &self.budget {
