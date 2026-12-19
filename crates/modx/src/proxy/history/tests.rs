@@ -35,6 +35,19 @@ fn sharing_requires_explicit_opt_in_and_dedicated_urls_take_precedence() -> Resu
     Ok(())
 }
 
+#[test]
+fn history_keys_match_existing_snapshots() -> Result<()> {
+    let auth = ClientAuth::ApiKey(ProxyKey::new(Some(PROXY_SECRET.into()))?);
+    let mut settings = BTreeMap::from([(URL.into(), "redis://127.0.0.1:6379".into())]);
+    let digest = "78ae4e0948441156cac75e971d9ef5c32416f799e1015c714251062813eb2b70";
+    for prefix in ["modx:history:v1:", "modx:history:{budget-v1}:thread:"] {
+        let store = Store::from_settings(&settings, &auth)?.expect("history enabled");
+        assert_eq!(store.turn(Uuid::nil()).key, format!("{prefix}{digest}"));
+        settings.insert(BUDGET.into(), "10000".into());
+    }
+    Ok(())
+}
+
 fn shared_store(limit: u64) -> Result<Store> {
     let url = env::var("MODX_TEST_REDIS_URL")?;
     let mut store = configured(&[
@@ -152,7 +165,7 @@ async fn growing_a_snapshot_can_displace_multiple_smaller_threads() -> Result<()
     let mut large = String::new();
     for i in 0_u8..64 {
         use std::fmt::Write;
-        write!(large, "{:x}", Sha256::digest([i]))?;
+        write!(large, "{:x}", HexDisplay(&Sha256::digest([i])))?;
     }
     assert!((2 * charge("one") + 1..=limit).contains(&charge(&large)));
     turn.commit(large.clone()).await;
